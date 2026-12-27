@@ -1129,6 +1129,23 @@
 
   // Persistent player Lv, EXP & promotion roster across chapters
   var playerProgress = {};
+  // Progress confirmed by clearing a chapter. Retry / reset / defeat return to this.
+  var committedProgress = null;
+  var SAVE_KEY = 'senjyutsu-srpg-save-v1';
+
+  function writeSave(chapterIdx) {
+    try {
+      window.localStorage.setItem(SAVE_KEY, JSON.stringify({ chapter: chapterIdx, progress: committedProgress }));
+    } catch (e) {}
+  }
+
+  function readSave() {
+    try {
+      var d = JSON.parse(window.localStorage.getItem(SAVE_KEY));
+      if (d && d.progress && d.chapter >= 0 && d.chapter < CHAPTERS.length) return d;
+    } catch (e) {}
+    return null;
+  }
 
   function resetPlayerProgress() {
     playerProgress = {
@@ -3078,6 +3095,8 @@
 
     if (!enemiesLeft) {
       savePlayerProgress();
+      committedProgress = JSON.parse(JSON.stringify(playerProgress));
+      writeSave(Math.min(currentChapterIdx + 1, CHAPTERS.length - 1));
       phase = 'ended';
       clearAiTimers();
       updateHeader();
@@ -3356,7 +3375,14 @@
     }
     if (!carryProgress) {
       resetPlayerProgress();
+      committedProgress = null;
     }
+    if (!committedProgress) {
+      resetPlayerProgress();
+      committedProgress = JSON.parse(JSON.stringify(playerProgress));
+    }
+    playerProgress = JSON.parse(JSON.stringify(committedProgress));
+    writeSave(idx);
     currentChapterIdx = idx;
     var ch = CHAPTERS[idx];
     terrains = ch.terrains;
@@ -3442,6 +3468,7 @@
       openChapterSelect();
     });
     document.getElementById('btn-full-reset').addEventListener('click', function () {
+      if (!window.confirm('セーブデータを消して最初から始めますか？')) return;
       startGame();
       loadChapter(0, false);
     });
@@ -3459,7 +3486,14 @@
 
     window.addEventListener('resize', resizeCanvas);
     resizeCanvas();
-    loadChapter(0, false);
+    var save = readSave();
+    if (save) {
+      committedProgress = save.progress;
+      document.getElementById('btn-title-start').textContent = 'つづきから';
+      loadChapter(save.chapter, true);
+    } else {
+      loadChapter(0, false);
+    }
   }
 
   if (document.readyState === 'loading') {
