@@ -697,7 +697,7 @@
   </main>
 
   <footer id="info-bar">
-    <div class="hint">連携上限: 攻+30%・守+2 ／ 拠点回復: 各ユニット1章につき1回</div>
+    <div class="hint">連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有</div>
   </footer>
 
   <!-- Opening Title Screen -->
@@ -1280,7 +1280,7 @@
     {
       title: '第1章「平原の遭遇戦」',
       shortTitle: '第1章 平原の遭遇戦',
-      story: '連携上限: 攻+30%・守+2 ／ 拠点回復: 各ユニット1章1回',
+      story: '連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有',
       desc: '平原と中央の砦。敵: 歩×2・鎧・術(4)',
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
       terrains: [
@@ -1325,7 +1325,7 @@
     {
       title: '第3章「川辺の橋渡し」',
       shortTitle: '第3章 川辺の橋渡し',
-      story: '大河を分断する2本の石橋。拠点回復は1回限り、計画的に使え。',
+      story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
       bases: { player: { x: 195, y: 630 }, enemy: { x: 195, y: 56 } },
       terrains: [
@@ -1601,6 +1601,14 @@
     return dist(unit.x, unit.y, b.x, b.y) <= BASE_HEAL_RADIUS;
   }
 
+  // Supplies: each base shares one healing stock per chapter
+  var BASE_STOCK = [[3,2],[3,2],[3,3],[3,4],[4,3],[4,4]];
+  var baseStock = { player: 3, enemy: 2 };
+
+  function syncBaseStock(team) {
+    units.forEach(function (u) { if (u.team === team) u.baseHealLeft = baseStock[team]; });
+  }
+
   function applyBaseHealing(team) {
     var b = team === 'player' ? bases.player : bases.enemy;
     if (!b) return 0;
@@ -1614,13 +1622,14 @@
         var healAmt = Math.max(4, Math.round(u.maxHp * 0.25));
         var actual = Math.min(healAmt, u.maxHp - u.hp);
         u.hp += actual;
-        u.baseHealLeft = Math.max(0, u.baseHealLeft - 1);
+        baseStock[team] = Math.max(0, baseStock[team] - 1);
+        syncBaseStock(team);
         healedCount++;
-        pops.push({ x: u.x, y: u.y - u.radius - 18, text: '+' + actual + ' 回復(残' + u.baseHealLeft + ')', color: '#4ade80', size: 14 });
+        pops.push({ x: u.x, y: u.y - u.radius - 18, text: '+' + actual + ' 回復(物資' + baseStock[team] + ')', color: '#4ade80', size: 14 });
 
         // After spending its base heal, enemy clears retreat mode and fights to the finish
-        if (team === 'enemy' && u.baseHealLeft === 0) {
-          u.retreating = false;
+        if (team === 'enemy' && baseStock.enemy === 0) {
+          units.forEach(function (e) { if (e.team === 'enemy') e.retreating = false; });
         }
       }
     }
@@ -2111,7 +2120,7 @@
     ctx.fillStyle = '#ffffff';
     ctx.strokeStyle = '#090f1c';
     ctx.lineWidth = 3;
-    var lbl = isPlayer ? '味方拠点' : '敵拠点';
+    var lbl = (isPlayer ? '味方拠点' : '敵拠点') + ' 物資' + baseStock[team];
     ctx.strokeText(lbl, 0, 26);
     ctx.fillText(lbl, 0, 26);
 
@@ -2663,8 +2672,8 @@
       ? '<span class="lv-chip' + (selected.promoted ? ' promoted' : '') + '">L' + selected.lv + (selected.promoted ? '★' : '') + '</span>'
       : (selected.retreating ? '<span class="retreat-chip">撤退中</span>' : '');
     var baseChip = selected.baseHealLeft > 0
-      ? '<span class="base-badge">拠点: 残1</span>'
-      : '<span class="base-badge used">拠点: 済</span>';
+      ? '<span class="base-badge">物資: ' + selected.baseHealLeft + '</span>'
+      : '<span class="base-badge used">物資切れ</span>';
     var terrainHtml = formatTerrainBadge(selected);
     var supHtml = formatSupportBadge(selected);
     var weakHtml = supHtml ? '' : ('<span class="weak-badge">' + (WEAK_LABELS[selected.cls] || '') + '</span>');
@@ -3410,6 +3419,9 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
+    baseStock = { player: BASE_STOCK[idx][0], enemy: BASE_STOCK[idx][1] };
+    syncBaseStock('player');
+    syncBaseStock('enemy');
     turn = 1;
     phase = 'player';
     selected = null;
