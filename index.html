@@ -566,6 +566,16 @@
     font-size: 11.5px;
   }
 
+  /* Full-reset confirmation (above the chapter select it is opened from) */
+  #confirm-overlay { z-index: 40; }
+
+  #btn-confirm-reset {
+    background: linear-gradient(180deg, #e04848 0%, #a32020 100%);
+    border-color: #ffb8b8;
+    color: #fff;
+    font-weight: 800;
+  }
+
   /* Opening title screen (below chapter/result overlays, above the board) */
   #title-overlay {
     z-index: 20;
@@ -713,6 +723,18 @@
       <div class="modal-btns">
         <button id="btn-full-reset">Lv初期化</button>
         <button id="btn-close-chapters" class="primary">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Reset Confirmation (in-game dialog; native dialogs are blocked in the Space sandbox) -->
+  <div id="confirm-overlay" class="overlay">
+    <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
+      <h2 id="confirm-title" class="modal-title">全リセット</h2>
+      <p id="confirm-desc" class="modal-desc">セーブデータを消して最初から始めますか？</p>
+      <div class="modal-btns">
+        <button id="btn-confirm-cancel">やめる</button>
+        <button id="btn-confirm-reset">消して最初から</button>
       </div>
     </div>
   </div>
@@ -3468,9 +3490,18 @@
       openChapterSelect();
     });
     document.getElementById('btn-full-reset').addEventListener('click', function () {
-      if (!window.confirm('セーブデータを消して最初から始めますか？')) return;
+      document.getElementById('confirm-overlay').classList.add('show');
+    });
+    document.getElementById('btn-confirm-cancel').addEventListener('click', function () {
+      document.getElementById('confirm-overlay').classList.remove('show');
+    });
+    document.getElementById('btn-confirm-reset').addEventListener('click', function () {
+      document.getElementById('confirm-overlay').classList.remove('show');
       startGame();
       loadChapter(0, false);
+    });
+    document.getElementById('confirm-overlay').addEventListener('click', function (e) {
+      if (e.target === this) this.classList.remove('show');
     });
     document.getElementById('btn-close-chapters').addEventListener('click', function () {
       document.getElementById('chapter-overlay').classList.remove('show');
