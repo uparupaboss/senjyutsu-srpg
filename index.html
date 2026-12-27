@@ -2588,18 +2588,58 @@
     ctx.restore();
   }
 
+  // Threat area: everywhere a tapped enemy can reach and attack next turn
+  var threatIds = {};
+  var threatLayer = null;
+
+  function drawThreats() {
+    var list = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+    if (!list.length) return;
+    if (!threatLayer) { threatLayer = document.createElement('canvas'); threatLayer.width = FW; threatLayer.height = FH; }
+    var g = threatLayer.getContext('2d');
+    g.clearRect(0, 0, FW, FH);
+    g.fillStyle = '#ef2b2b';
+    var caches = list.map(function (en) {
+      var cache = computeRayCache(en, en.x, en.y);
+      // paint the attack circle from sample points covering the whole move area
+      cache.pts.forEach(function (pt) {
+        [0, 0.25, 0.5, 0.75, 1].forEach(function (k) {
+          g.beginPath();
+          g.arc(en.x + (pt.x - en.x) * k, en.y + (pt.y - en.y) * k, en.atkR, 0, Math.PI * 2);
+          g.fill();
+        });
+      });
+      return cache;
+    });
+    ctx.save();
+    ctx.globalAlpha = 0.3; // one flat layer, so overlaps do not get darker
+    ctx.drawImage(threatLayer, 0, 0, FW, FH);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#ff5a5a';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    caches.forEach(function (c) { // dashed line = movement limit
+      ctx.beginPath();
+      c.pts.forEach(function (pt, i) { if (i) ctx.lineTo(pt.x, pt.y); else ctx.moveTo(pt.x, pt.y); });
+      ctx.closePath();
+      ctx.stroke();
+    });
+    ctx.restore();
+  }
+
   function render() {
     if (!ctx) return;
     drawTerrain();
     drawBase(bases.player, 'player');
     drawBase(bases.enemy, 'enemy');
+    drawThreats();
     drawSupportLinks();
     drawFocusLines();
 
-    if (selected && rayCache && !selected.moved && !(selected.team === 'player' && selected.acted)) {
+    if (selected && selected.team === 'player' && rayCache && !selected.moved && !(selected.team === 'player' && selected.acted)) {
       drawMovePolygon(rayCache, selected.team === 'player');
     }
-    if (selected) {
+    if (selected && selected.team === 'player') {
       drawAttackCircle(selected);
     }
     if (selected && selected.moved && !selected.acted && selected.moveOrigin) {
@@ -3041,6 +3081,17 @@
           return;
         }
       }
+    }
+
+    if (hitUnit && hitUnit.team === 'enemy') {
+      threatIds[hitUnit.id] = !threatIds[hitUnit.id];
+      selected = threatIds[hitUnit.id] ? hitUnit : null;
+      rayCache = null;
+      lockedTarget = null;
+      targetsInRange = [];
+      updateInfoBar();
+      render();
+      return;
     }
 
     if (hitUnit && hitUnit.team === 'player' && !hitUnit.acted) {
@@ -3611,6 +3662,7 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
+    threatIds = {};
     baseStock = { player: ch.stock[0], enemy: ch.stock[1] };
     syncBaseStock('player');
     syncBaseStock('enemy');
