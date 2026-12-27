@@ -1462,13 +1462,12 @@
       story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
       bases: { player: { x: 195, y: 630 }, enemy: { x: 195, y: 56 } },
+      // River: full-width band y=298..382; bridges x=94..150 / 240..296 are
+      // plain ground over it (listed after the river so they win the lookup).
       terrains: [
-        { type: 'water', x: 52,  y: 340, rx: 56, ry: 42 },
-        { type: 'water', x: 195, y: 340, rx: 46, ry: 42 },
-        { type: 'water', x: 338, y: 340, rx: 56, ry: 42 },
-        { type: 'rock',  x: 42,  y: 340, r: 28 },
-        { type: 'rock',  x: 195, y: 340, r: 30 },
-        { type: 'rock',  x: 348, y: 340, r: 28 },
+        { type: 'water', rect: true, x: 0,   y: 298, w: 390, h: 84 },
+        { type: 'plain', bridge: true, rect: true, x: 94,  y: 298, w: 56, h: 84 },
+        { type: 'plain', bridge: true, rect: true, x: 240, y: 298, w: 56, h: 84 },
         { type: 'fort',  x: 122, y: 266, r: 28 },
         { type: 'bush',  x: 268, y: 416, r: 30 }
       ],
@@ -1568,7 +1567,9 @@
   //   goal: 'all' | 'break' | ['defend', turns] | ['boss', cls]
   //   stock: [player, enemy] supplies / lv: enemy level
   //   bg: optional FIELD_BG_SRC key for a battlefield picture (e.g. 'ch02')
-  //   land: [type, x, y, r]  (water: [type, x, y, rx, ry])
+  //   land: [type, x, y, r]  (water ellipse: [type, x, y, rx, ry])
+  //         ['rect', type, x, y, w, h]  rectangle, x/y = top-left corner
+  //         ['bridge', x, y, w, h]  plain-ground bridge deck (rect)
   //   foes: [cls, x, y]
   function defineChapter(d) {
     var n = CHAPTERS.length + 1;
@@ -1584,6 +1585,8 @@
       story: d.story, desc: d.story, goal: goal, stock: d.stock, bg: d.bg || null,
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
       terrains: d.land.map(function (t) {
+        if (t[0] === 'rect') return { type: t[1], rect: true, x: t[2], y: t[3], w: t[4], h: t[5] };
+        if (t[0] === 'bridge') return { type: 'plain', bridge: true, rect: true, x: t[1], y: t[2], w: t[3], h: t[4] };
         return t[0] === 'water'
           ? { type: t[0], x: t[1], y: t[2], rx: t[3], ry: t[4] }
           : { type: t[0], x: t[1], y: t[2], r: t[3] };
@@ -1906,20 +1909,26 @@
   }
 
   // ==================== Terrain Lookup ====================
+  // Shapes: circle {x,y,r} / ellipse {x,y,rx,ry} (x,y = center) and
+  // rectangle {rect:true, x,y,w,h} (x,y = top-left). Later entries win,
+  // so a bridge (plain rect) listed after a river overrides the water.
+  function terrainContains(t, x, y) {
+    if (t.rect) return x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h;
+    if (t.rx && t.ry) {
+      var nx = (x - t.x) / t.rx;
+      var ny = (y - t.y) / t.ry;
+      return nx * nx + ny * ny <= 1;
+    }
+    return dist(x, y, t.x, t.y) <= t.r;
+  }
+
   function getTerrainAt(x, y) {
     for (var r = terrains.length - 1; r >= 0; r--) {
       var rt = terrains[r];
-      if (rt.type === 'rock' && dist(x, y, rt.x, rt.y) <= rt.r) return 'rock';
+      if (rt.type === 'rock' && terrainContains(rt, x, y)) return 'rock';
     }
     for (var i = terrains.length - 1; i >= 0; i--) {
-      var t = terrains[i];
-      if (t.rx && t.ry) {
-        var nx = (x - t.x) / t.rx;
-        var ny = (y - t.y) / t.ry;
-        if (nx * nx + ny * ny <= 1) return t.type;
-      } else if (dist(x, y, t.x, t.y) <= t.r) {
-        return t.type;
-      }
+      if (terrainContains(terrains[i], x, y)) return terrains[i].type;
     }
     return 'plain';
   }
@@ -2205,61 +2214,108 @@
     for (var i = 0; i < terrains.length; i++) {
       var t = terrains[i];
       var meta = TERRAIN_META[t.type];
+      // Center for decorations/label (rect x/y is the top-left corner)
+      var cx = t.rect ? t.x + t.w / 2 : t.x;
+      var cy = t.rect ? t.y + t.h / 2 : t.y;
       ctx.save();
       ctx.beginPath();
-      if (t.rx && t.ry) {
+      if (t.rect) {
+        ctx.rect(t.x, t.y, t.w, t.h);
+      } else if (t.rx && t.ry) {
         ctx.ellipse(t.x, t.y, t.rx, t.ry, 0, 0, Math.PI * 2);
       } else {
         ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
       }
-      ctx.fillStyle = meta.color;
+      ctx.fillStyle = t.bridge ? '#c2b28f' : meta.color;
       ctx.fill();
       ctx.lineWidth = 2;
       ctx.strokeStyle = 'rgba(84, 72, 44, 0.38)';
       ctx.stroke();
 
+      if (t.bridge) {
+        // Stone bridge deck: slab joints across, parapets along both edges
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(t.x, t.y, t.w, t.h);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(110, 96, 66, 0.55)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (var by = t.y + 12; by < t.y + t.h; by += 12) {
+          ctx.moveTo(t.x, by);
+          ctx.lineTo(t.x + t.w, by);
+        }
+        ctx.stroke();
+        ctx.strokeStyle = '#7a6a4a';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(t.x + 3, t.y);
+        ctx.lineTo(t.x + 3, t.y + t.h);
+        ctx.moveTo(t.x + t.w - 3, t.y);
+        ctx.lineTo(t.x + t.w - 3, t.y + t.h);
+        ctx.stroke();
+        ctx.restore();
+      } else if (t.rect && t.type === 'water') {
+        // Wave marks spread over the whole river band
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(t.x, t.y, t.w, t.h);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(190, 230, 250, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (var wy = t.y + 16; wy < t.y + t.h; wy += 24) {
+          for (var wx = t.x + 22 + ((wy / 24) % 2) * 26; wx < t.x + t.w; wx += 52) {
+            ctx.arc(wx, wy, 9, Math.PI * 0.15, Math.PI * 0.85);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (t.type === 'forest') {
         ctx.fillStyle = '#2e4a2e';
         ctx.beginPath();
-        ctx.arc(t.x - 16, t.y - 14, 15, 0, Math.PI * 2);
-        ctx.arc(t.x + 15, t.y + 10, 14, 0, Math.PI * 2);
+        ctx.arc(cx - 16, cy - 14, 15, 0, Math.PI * 2);
+        ctx.arc(cx + 15, cy + 10, 14, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = 'rgba(145, 173, 121, 0.55)';
         ctx.beginPath();
-        ctx.arc(t.x - 20, t.y - 19, 7, 0, Math.PI * 2);
-        ctx.arc(t.x + 11, t.y + 5, 6, 0, Math.PI * 2);
+        ctx.arc(cx - 20, cy - 19, 7, 0, Math.PI * 2);
+        ctx.arc(cx + 11, cy + 5, 6, 0, Math.PI * 2);
         ctx.fill();
       } else if (t.type === 'bush') {
         ctx.fillStyle = 'rgba(145, 173, 121, 0.6)';
         ctx.beginPath();
-        ctx.arc(t.x - 13, t.y - 8, 9, 0, Math.PI * 2);
-        ctx.arc(t.x + 12, t.y + 7, 8, 0, Math.PI * 2);
+        ctx.arc(cx - 13, cy - 8, 9, 0, Math.PI * 2);
+        ctx.arc(cx + 12, cy + 7, 8, 0, Math.PI * 2);
         ctx.fill();
-      } else if (t.type === 'water') {
+      } else if (t.type === 'water' && !t.rect) {
         ctx.strokeStyle = 'rgba(190, 230, 250, 0.65)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(t.x - 14, t.y - 6, 9, Math.PI * 0.15, Math.PI * 0.85);
-        ctx.arc(t.x + 13, t.y + 8, 8, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.arc(cx - 14, cy - 6, 9, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.arc(cx + 13, cy + 8, 8, Math.PI * 0.15, Math.PI * 0.85);
         ctx.stroke();
       } else if (t.type === 'fort') {
+        var fortR = t.rect ? Math.min(t.w, t.h) / 2 : t.r;
         ctx.fillStyle = '#b4a670';
         ctx.beginPath();
-        ctx.arc(t.x, t.y, t.r - 9, 0, Math.PI * 2);
+        ctx.arc(cx, cy, fortR - 9, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#6f6f54';
         ctx.lineWidth = 3.5;
         ctx.beginPath();
-        ctx.arc(t.x, t.y, t.r - 8, 0, Math.PI * 2);
+        ctx.arc(cx, cy, fortR - 8, 0, Math.PI * 2);
         ctx.stroke();
       } else if (t.type === 'rock') {
         ctx.fillStyle = '#a49d8d';
         ctx.beginPath();
-        ctx.arc(t.x - 5, t.y - 5, 9, 0, Math.PI * 2);
+        ctx.arc(cx - 5, cy - 5, 9, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = 'rgba(230, 226, 214, 0.7)';
         ctx.beginPath();
-        ctx.arc(t.x - 8, t.y - 8, 4, 0, Math.PI * 2);
+        ctx.arc(cx - 8, cy - 8, 4, 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -2270,9 +2326,10 @@
       ctx.textBaseline = 'middle';
       ctx.lineWidth = 3;
       ctx.strokeStyle = pale ? 'rgba(250, 248, 230, 0.55)' : 'rgba(24, 34, 22, 0.45)';
-      ctx.strokeText(meta.label, t.x, t.y);
+      var lbl = t.bridge ? '橋' : meta.label;
+      ctx.strokeText(lbl, cx, cy);
       ctx.fillStyle = pale ? 'rgba(70, 60, 36, 0.9)' : 'rgba(255,255,255,0.92)';
-      ctx.fillText(meta.label, t.x, t.y);
+      ctx.fillText(lbl, cx, cy);
       ctx.restore();
     }
   }
