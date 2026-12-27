@@ -600,6 +600,122 @@
     font-size: 11.5px;
   }
 
+  /* Scenario overlay: synopsis + short dialogue (tap to advance) */
+  #story-overlay {
+    z-index: 35;
+    background: rgba(8, 13, 25, 0.72);
+    align-items: flex-end;
+    cursor: pointer;
+    padding-bottom: max(18px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+  }
+
+  #btn-story-skip {
+    position: absolute;
+    top: max(14px, env(safe-area-inset-top, 0px));
+    right: 14px;
+    padding: 7px 14px;
+    font-size: 12px;
+    border-radius: 999px;
+    background: rgba(24, 38, 64, 0.9);
+  }
+
+  .story-card {
+    background: var(--navy-panel);
+    border: 2px solid var(--gold);
+    border-radius: 12px;
+    padding: 16px 18px 14px;
+    max-width: 420px;
+    width: 100%;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.72);
+  }
+
+  .story-title {
+    font-size: 17px;
+    font-weight: 900;
+    color: var(--gold-light);
+    margin: 0 0 8px;
+    text-align: center;
+    letter-spacing: 0.04em;
+  }
+
+  .story-synopsis {
+    font-size: 13px;
+    color: var(--text-main);
+    line-height: 1.75;
+    margin: 0;
+  }
+
+  .story-talk {
+    margin-top: 12px;
+    border-top: 1px solid #3c517a;
+    padding-top: 12px;
+    min-height: 74px;
+  }
+
+  .story-speaker {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 800;
+    color: #dbeafe;
+    background: #1d4ed8;
+    border: 1px solid #93c5fd;
+    border-radius: 999px;
+    padding: 2px 12px;
+    margin-bottom: 7px;
+  }
+
+  .story-speaker.enemy {
+    color: #fee2e2;
+    background: #b91c1c;
+    border-color: #fca5a5;
+  }
+
+  .story-line {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #fff8e1;
+    line-height: 1.65;
+    margin: 0;
+  }
+
+  .story-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 10px;
+    min-height: 14px;
+  }
+
+  .story-dots {
+    display: flex;
+    gap: 5px;
+  }
+
+  .story-dots i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3c517a;
+  }
+
+  .story-dots i.on { background: var(--gold); }
+
+  .story-next {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--gold-light);
+    animation: story-blink 1.1s ease-in-out infinite;
+  }
+
+  @keyframes story-blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .story-next { animation: none; }
+  }
+
   /* Full-reset confirmation (above the chapter select it is opened from) */
   #confirm-overlay { z-index: 40; }
 
@@ -783,6 +899,23 @@
         <button id="btn-res-chapters">章選択</button>
         <button id="btn-retry">もう一度</button>
         <button id="btn-next" class="primary">次の章へ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scenario Overlay: synopsis + dialogue, tap to advance -->
+  <div id="story-overlay" class="overlay">
+    <button id="btn-story-skip">スキップ ≫</button>
+    <div class="story-card">
+      <h2 id="story-title" class="story-title"></h2>
+      <p id="story-synopsis" class="story-synopsis"></p>
+      <div id="story-talk" class="story-talk">
+        <span id="story-speaker" class="story-speaker"></span>
+        <p id="story-line" class="story-line"></p>
+      </div>
+      <div class="story-foot">
+        <span id="story-dots" class="story-dots"></span>
+        <span class="story-next">▼ タップで進む</span>
       </div>
     </div>
   </div>
@@ -1163,7 +1296,7 @@
     else setBgmScene(phase === 'enemy' ? 'enemy' : 'field');
   }
 
-  function startGame() {
+  function startGame(withIntro) {
     if (gameStarted) return;
     gameStarted = true;
     document.getElementById('title-overlay').classList.remove('show');
@@ -1175,6 +1308,7 @@
       });
     }
     syncBattleBgm();
+    if (withIntro) showChapterIntro();
   }
 
   function initBgm() {
@@ -1211,7 +1345,7 @@
         return;
       }
       ensureBgmStarted();
-      startGame();
+      startGame(true);
     });
     function firstGesture(e) {
       // The toggle buttons handle themselves; don't start-then-stop.
@@ -1348,10 +1482,21 @@
     }
   }
 
+  // Named characters: ally squad members and the enemy generals.
+  // unit.name stays the class name; charName is the personal name.
+  var PLAYER_NAMES = {
+    knight: 'アレン', soldier: 'バルド', archer: 'リーナ',
+    armor: 'ルグナー', mage: 'セオ', giant: 'ドルガン'
+  };
+  var ENEMY_SPEAKERS = { 'ヴォルネイ': true, 'ジャルク': true };
+
+  function plateName(u) { return u.charName || u.name; }
+  function dispName(u) { return u.charName ? u.charName + '（' + u.name + '）' : u.name; }
+
   function makeUnit(id, team, cls, x, y) {
     var base = {
       giant:   { icon: '巨', name: 'ジャイアント', cost: 2, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
-      demon:   { icon: '魔', name: '魔王',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
+      demon:   { icon: '将', name: '大将',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
       dragon:  { icon: '竜', name: 'ドラゴン',     cost: 2, radius: 30, hp: 40, atk: 13, def: 7,  moveBudget: 145, atkR: 68 },
       knight:  { icon: '騎', name: 'ナイト',       cost: 1, radius: 21, hp: 22, atk: 10, def: 5,  moveBudget: 192, atkR: 54 },
       soldier: { icon: '歩', name: 'ソルジャー',   cost: 1, radius: 21, hp: 22, atk: 9,  def: 5,  moveBudget: 136, atkR: 58 },
@@ -1379,6 +1524,7 @@
       cls: cls,
       icon: base.icon,
       name: base.name,
+      charName: team === 'player' ? (PLAYER_NAMES[cls] || null) : null,
       cost: base.cost,
       radius: base.radius,
       lv: lv,
@@ -1424,6 +1570,9 @@
       shortTitle: '第1章 平原の遭遇戦',
       story: '連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有',
       desc: '平原と中央の砦。敵: 歩×2・鎧・術(4)',
+      synopsis: 'アルシオン帝国が国境を越えた。セルリア王国の小隊アレン隊は、国境平原で帝国先遣隊と遭遇する。',
+      talkBefore: [['アレン', '敵は先遣隊だ。ここで止める'], ['バルド', '砦を取るか、茂みで受けるかだな'], ['リーナ', '孤立した奴から狙われる。固まって行こう']],
+      talkAfter: [['セオ', '先遣隊は退いた。でも、これは始まりに過ぎない']],
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
       terrains: [
         { type: 'bush', x: 195, y: 390, r: 44 },
@@ -1444,6 +1593,9 @@
       shortTitle: '第2章 森の伏兵',
       story: '深い森を抜ける街道。連携は最大2体分(攻+30%・守+2)。',
       desc: '左右に大森林。敵: 騎×2・弓×2・鎧(5)',
+      synopsis: '本隊と合流するため森を抜けるアレン隊。だが森には帝国の伏兵が潜んでいた。',
+      talkBefore: [['ルグナー', '森の敵は硬い。無理に倒すな'], ['アレン', '突破して本隊と合流する']],
+      talkAfter: [['バルド', '合流できた。次は橋を守る']],
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 56 } },
       terrains: [
         { type: 'forest', x: 56,  y: 220, r: 72 },
@@ -1471,6 +1623,9 @@
       shortTitle: '第3章 川辺の橋渡し',
       story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
+      synopsis: '本隊が川を渡る間、アレン隊は橋の砦を守る。物資は限られている。',
+      talkBefore: [['ドルガン', '橋は俺が塞ぐ'], ['セオ', '物資は計画的に。回復は誰に使うか選んで']],
+      talkAfter: [['アレン', '本隊が渡り切った。反撃に移る']],
       bases: { player: { x: 195, y: 630 }, enemy: { x: 195, y: 56 } },
       // River: full-width band y=298..382; bridges x=94..150 / 240..296 are
       // plain ground over it (listed after the river so they win the lookup).
@@ -1501,6 +1656,9 @@
       shortTitle: '第4章 双城の挟撃',
       story: '東西にそびえる双子の砦。回復を使い切った敵はもう引かない。',
       desc: '左右に砦(守+3)。敵: 騎×2・弓・歩・術(5)',
+      synopsis: '国境の双子の砦を帝国に奪われた。両砦を取り返さなければ補給線が切れる。',
+      talkBefore: [['リーナ', '左右に分かれた敵。部隊を分ける？'], ['アレン', '分ければ連携が切れる。片側から潰す']],
+      talkAfter: [['バルド', '補給線は守れた']],
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
       terrains: [
         { type: 'fort',   x: 78,  y: 290, r: 42 },
@@ -1525,6 +1683,9 @@
       shortTitle: '第5章 竜の巣窟',
       story: '険しい岩山の先に潜む飛竜。弓の特効と連携で射落とせ！',
       desc: '岩山と飛竜ボス。敵: 竜・弓・術・鎧(4)',
+      synopsis: '帝国の軍用竜が岩場に巣を作り、補給路を脅かしている。',
+      talkBefore: [['リーナ', '竜は私の矢が効く。射程に入れて'], ['ルグナー', '集中攻撃で一気に落とせ']],
+      talkAfter: [['セオ', '竜騎兵まで出してくるなんて、本気だ']],
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 60 } },
       terrains: [
         { type: 'rock',   x: 72,  y: 280, r: 36 },
@@ -1544,11 +1705,15 @@
       }
     },
     {
-      title: '第6章「魔王城決戦」',
-      goal: {type:'boss',text:'魔王撃破',cls:'demon'}, stock: [4, 4], bg: 'ch06',
-      shortTitle: '第6章 魔王城決戦',
-      story: '玉座の間で双ボス決戦。術・弓の特効と連携を駆使せよ！',
-      desc: '双ボス最終決戦。敵: 竜・魔王・術・騎(4)',
+      title: '第6章「先遣軍との決戦」',
+      goal: {type:'boss',text:'大将撃破',cls:'demon'}, stock: [4, 4], bg: 'ch06',
+      shortTitle: '第6章 先遣軍との決戦',
+      story: '砦の大将と竜の双ボス。術・弓の特効と連携を駆使せよ！',
+      desc: '先遣軍将軍との決戦。敵: 竜・大将・術・騎(4)',
+      synopsis: '帝国先遣軍の将軍ヴォルネイが姿を現した。ここで叩けば侵攻は止まる。',
+      talkBefore: [['ヴォルネイ', '小隊風情が、よくここまで'], ['アレン', '国境は渡さない']],
+      talkAfter: [['ヴォルネイ', '先遣軍は退く……だが本軍が来る'], ['アレン', '来るなら、迎え撃つだけだ']],
+      bossName: 'ヴォルネイ',
       bases: { player: { x: 195, y: 634 }, enemy: { x: 195, y: 58 } },
       terrains: [
         { type: 'fort',   x: 195, y: 146, r: 46 },
@@ -1581,6 +1746,8 @@
   //         ['rect', type, x, y, w, h]  rectangle, x/y = top-left corner
   //         ['bridge', x, y, w, h]  plain-ground bridge deck (rect)
   //   foes: [cls, x, y]
+  //   synopsis: あらすじ / talkBefore・talkAfter: [[話者, セリフ], ...]
+  //   bossName: 敵大将（demon）の個人名（任意）
   function defineChapter(d) {
     var n = CHAPTERS.length + 1;
     var g = [].concat(d.goal);
@@ -1588,11 +1755,13 @@
     if (g[0] === 'all') goal.text = '敵を全滅';
     if (g[0] === 'break') goal.text = '敵拠点へ突破';
     if (g[0] === 'defend') { goal.turns = g[1]; goal.text = g[1] + 'ターン防衛'; }
-    if (g[0] === 'boss') { goal.cls = g[1]; goal.text = (g[1] === 'demon' ? '魔王' : 'ドラゴン') + '撃破'; }
+    if (g[0] === 'boss') { goal.cls = g[1]; goal.text = (g[1] === 'demon' ? '大将' : 'ドラゴン') + '撃破'; }
     CHAPTERS.push({
       title: '第' + n + '章「' + d.name + '」',
       shortTitle: '第' + n + '章 ' + d.name,
       story: d.story, desc: d.story, goal: goal, stock: d.stock, bg: d.bg || null,
+      synopsis: d.synopsis || '', talkBefore: d.talkBefore || [], talkAfter: d.talkAfter || [],
+      bossName: d.bossName || null,
       bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
       terrains: d.land.map(function (t) {
         if (t[0] === 'rect') return { type: t[1], rect: true, x: t[2], y: t[3], w: t[4], h: t[5] };
@@ -1615,22 +1784,41 @@
   }
 
   // ---- Pack 2: chapters 7-12 ----
-  defineChapter({ name: '荒野の残党', goal: 'all', stock: [3, 3], lv: 2, bg: 'ch07', story: '魔王の残党が荒野に集結した。',
+  defineChapter({ name: '荒野の追撃', goal: 'all', stock: [3, 3], lv: 2, bg: 'ch07', story: '退却する帝国残党を荒野で追う。',
+    synopsis: '王国は反攻を決めた。退却する帝国残党を荒野で追う。物資は少ない。',
+    talkBefore: [['バルド', '追撃だ。短期決戦で行く'], ['リーナ', '敵ナイトの機動に注意']],
+    talkAfter: [['アレン', '帝国領に入る。ここからは攻める側だ']],
     land: [['rock',100,330,30],['rock',290,330,30],['bush',195,400,40]],
     foes: [['knight',90,180],['knight',300,180],['soldier',150,220],['soldier',240,220],['mage',195,130]] });
-  defineChapter({ name: '密林の脱出', goal: 'break', stock: [3, 2], lv: 2, bg: 'ch08', story: '密林を抜けて敵陣の奥へ。',
+  defineChapter({ name: '密林の進軍', goal: 'break', stock: [3, 2], lv: 2, bg: 'ch08', story: '密林を抜けて敵陣の奥へ。',
+    synopsis: '帝国領の密林。移動が歪み、隊列が乱れる。',
+    talkBefore: [['ルグナー', '俺は遅い。置いていくか？'], ['アレン', '置いていかない。固まって進む']],
+    talkAfter: [['セオ', '密林を抜けた。湖が見える']],
     land: [['forest',80,260,70],['forest',310,380,70],['bush',195,320,34]],
     foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260]] });
   defineChapter({ name: '湖畔の籠城', goal: ['defend', 6], stock: [4, 2], lv: 3, bg: 'ch09', story: '援軍が来るまで持ちこたえろ。',
+    synopsis: 'ミレ湖畔の砦を奪ったアレン隊。帝国の反撃を籠城で受ける。',
+    talkBefore: [['ドルガン', '砦は任せろ'], ['セオ', '物資は4。敵の物資が尽きれば撤退も止まる']],
+    talkAfter: [['バルド', '砦は守り切った。関所が見えてきた']],
     land: [['water',70,350,70,45],['water',320,350,70,45],['fort',195,470,44]],
     foes: [['knight',120,180],['knight',270,180],['soldier',195,230],['armor',195,150],['archer',300,110]] });
   defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 3, bg: 'ch10', story: '重装兵が守る狭い関所。',
+    synopsis: '帝都への道を塞ぐ黒鉄関。隘路の砦に重装兵が陣取る。',
+    talkBefore: [['セオ', '重装兵には私の魔法が効く'], ['アレン', '集中攻撃で関を破る']],
+    talkAfter: [['リーナ', '関所突破。あとは竜騎兵だけ']],
     land: [['rock',60,300,55],['rock',330,300,55],['fort',195,260,40]],
     foes: [['armor',150,250],['armor',240,250],['mage',110,150],['mage',280,150],['archer',195,110]] });
   defineChapter({ name: '蒼竜の再来', goal: ['boss', 'dragon'], stock: [4, 3], lv: 4, bg: 'ch11', story: '新たな飛竜が空を覆う。',
+    synopsis: '川の向こうに帝国竜騎兵の本隊。渡河中に狙われる。',
+    talkBefore: [['リーナ', '危険範囲を見て。竜の届く場所に立つな'], ['アレン', '渡り切って、竜を落とす']],
+    talkAfter: [['バルド', '竜騎兵は退いた。帝都は近い']],
     land: [['water',195,360,80,35],['forest',70,440,45],['fort',195,180,40]],
     foes: [['dragon',195,178],['knight',90,230],['knight',300,230],['mage',195,100]] });
-  defineChapter({ name: '真魔王の玉座', goal: ['boss', 'demon'], stock: [5, 4], lv: 4, bg: 'ch12', story: '蘇った魔王との最後の戦い。',
+  defineChapter({ name: '帝都への道', goal: ['boss', 'demon'], stock: [5, 4], lv: 4, bg: 'ch12', story: '帝国本軍の大将ジャルクとの決戦。',
+    synopsis: '帝国本軍の大将ジャルクが帝都前で待ち受ける。連携と物資のすべてを賭けた決戦。',
+    talkBefore: [['ジャルク', 'セルリアの小隊か。よくぞここまで'], ['アレン', '戦争を終わらせに来た']],
+    talkAfter: [['ジャルク', '……見事だ。講和を申し入れる'], ['アレン', '帰ろう。みんなで']],
+    bossName: 'ジャルク',
     land: [['fort',195,150,46],['fort',195,480,36],['rock',90,300,30],['rock',300,300,30]],
     foes: [['demon',195,148],['dragon',95,200],['armor',195,260],['mage',300,190],['archer',320,110]] });
 
@@ -1906,12 +2094,12 @@
 
     if (promotedNow) {
       pops.push({ x: unit.x, y: unit.y - unit.radius - 46, text: 'CLASS CHANGE!', color: '#fde047', size: 17 });
-      pops.push({ x: unit.x, y: unit.y - unit.radius - 26, text: unit.name + ' Lv' + unit.lv, color: '#fef08a', size: 14 });
-      lastLvMsg = '★ ' + unit.name + 'へクラスチェンジ！(Lv' + unit.lv + ')';
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 26, text: plateName(unit) + ' Lv' + unit.lv, color: '#fef08a', size: 14 });
+      lastLvMsg = dispName(unit) + 'へクラスチェンジ！(Lv' + unit.lv + ')';
     } else if (leveledUp) {
       pops.push({ x: unit.x, y: unit.y - unit.radius - 38, text: 'LV UP! Lv' + unit.lv, color: '#ffe033', size: 17 });
       pops.push({ x: unit.x, y: unit.y - unit.radius - 20, text: '+HP3 +攻2 +守1', color: '#86efac', size: 12.5 });
-      lastLvMsg = unit.name + ' LV UP! Lv' + unit.lv + ' (+HP3 +攻2 +守1)';
+      lastLvMsg = dispName(unit) + ' LV UP! Lv' + unit.lv + ' (+HP3 +攻2 +守1)';
     } else {
       pops.push({ x: unit.x, y: unit.y - unit.radius - 22, text: '+' + amount + ' EXP', color: '#7dd3fc', size: 13 });
     }
@@ -2762,11 +2950,12 @@
     }
 
     ctx.font = 'bold 10px sans-serif';
-    var nameW = ctx.measureText(u.name).width + 8;
+    var plate = plateName(u);
+    var nameW = ctx.measureText(plate).width + 8;
     ctx.fillStyle = 'rgba(9, 15, 28, 0.85)';
     ctx.fillRect(-nameW / 2, topY - 16, nameW, 13);
     ctx.fillStyle = isLarge ? '#fde047' : (isPlayer ? '#fff4c2' : '#ffe0e0');
-    ctx.fillText(u.name, 0, topY - 9.5);
+    ctx.fillText(plate, 0, topY - 9.5);
 
     if (showAdvTag) {
       var tagY = (!isPlayer && u.retreating) ? (topY - 47) : (topY - 32);
@@ -3073,7 +3262,7 @@
       '<div class="info-row">' +
         '<div class="unit-title">' +
           '<span class="unit-icon ' + iconCls + '">' + selected.icon + '</span>' +
-          '<span class="unit-name">' + selected.name + '</span>' +
+          '<span class="unit-name">' + dispName(selected) + '</span>' +
           lvChip +
           baseChip +
           (selected.team === 'player' && selected.moved && !selected.acted ? '<span class="moved-chip">移動済</span>' : '') +
@@ -3090,7 +3279,7 @@
     if (atkBtn) {
       atkBtn.addEventListener('click', function () {
         if (selected && lockedTarget) {
-          pushUndo(selected.name + 'の攻撃');
+          pushUndo(plateName(selected) + 'の攻撃');
           performAttack(selected, lockedTarget);
           clearSelectionAndCheckTurn();
         }
@@ -3112,7 +3301,7 @@
     if (waitBtn) {
       waitBtn.addEventListener('click', function () {
         if (selected) {
-          pushUndo(selected.name + 'の待機');
+          pushUndo(plateName(selected) + 'の待機');
           selected.acted = true;
           clearSelectionAndCheckTurn();
         }
@@ -3318,7 +3507,7 @@
       if (isInAttackCircle(selected, hitUnit)) {
         var fList = focusMap[hitUnit.id] || [];
         if (fList.length < 2) {
-          pushUndo(selected.name + 'の攻撃');
+          pushUndo(plateName(selected) + 'の攻撃');
           performAttack(selected, hitUnit);
           clearSelectionAndCheckTurn();
           return;
@@ -3356,7 +3545,7 @@
         rayCache = computeRayCache(hitUnit, hitUnit.x, hitUnit.y);
         isDragging = true;
         dropState = 'idle';
-        pendingMoveSnapshot = captureSnapshot(hitUnit.name + 'の移動');
+        pendingMoveSnapshot = captureSnapshot(plateName(hitUnit) + 'の移動');
         walkStart(hitUnit);
         if (canvas.setPointerCapture) {
           try { canvas.setPointerCapture(evt.pointerId); } catch (err) {}
@@ -3609,6 +3798,7 @@
   }
 
   function checkVictoryOrDefeat() {
+    if (phase === 'ended') return true;
     var playersLeft = units.some(function (u) { return u.team === 'player' && u.hp > 0; });
     var enemiesLeft = units.some(function (u) { return u.team === 'enemy' && u.hp > 0; });
     var nextBtn = document.getElementById('btn-next');
@@ -3621,14 +3811,19 @@
       clearAiTimers();
       updateHeader();
       var isFinal = (currentChapterIdx === CHAPTERS.length - 1);
-      document.getElementById('result-title').textContent = isFinal ? '全章クリア！' : '章クリア！';
-      document.getElementById('result-title').style.color = '#ffe066';
-      document.getElementById('result-desc').textContent = isFinal
-        ? '魔王を撃破しました！\n全章クリア！おめでとう！（ターン ' + turn + '）'
-        : CHAPTERS[currentChapterIdx].title + ' を突破！（ターン ' + turn + '）\nLv・EXPは次の章へ引き継がれます。';
-      nextBtn.style.display = isFinal ? 'none' : 'block';
-      document.getElementById('result-overlay').classList.add('show');
-      setBgmScene(isFinal ? 'ending' : 'field');
+      var clearedTitle = CHAPTERS[currentChapterIdx].title;
+      var clearedTurn = turn;
+      // Post-battle dialogue first; the clear / ending screen follows it.
+      showStory(clearedTitle, null, CHAPTERS[currentChapterIdx].talkAfter, function () {
+        document.getElementById('result-title').textContent = isFinal ? '全章クリア！' : '章クリア！';
+        document.getElementById('result-title').style.color = '#ffe066';
+        document.getElementById('result-desc').textContent = isFinal
+          ? '大将ジャルクを撃破しました！\n全章クリア！おめでとう！（ターン ' + clearedTurn + '）'
+          : clearedTitle + ' を突破！（ターン ' + clearedTurn + '）\nLv・EXPは次の章へ引き継がれます。';
+        nextBtn.style.display = isFinal ? 'none' : 'block';
+        document.getElementById('result-overlay').classList.add('show');
+        setBgmScene(isFinal ? 'ending' : 'field');
+      });
       return true;
     }
     if (!playersLeft) {
@@ -3724,7 +3919,7 @@
       if (bestFocusPlayer) {
         var fAttackers = enemyFocusMap[bestFocusPlayer.id];
         var isoTag = getSupportInfo(bestFocusPlayer).rawCount === 0 ? '【孤立】' : '';
-        updateInfoBar('<div class="hint-enemy">⚠ 敵が' + isoTag + '「' + bestFocusPlayer.name + '」に集中攻撃 (敵×' + fAttackers.length + ')！</div>');
+        updateInfoBar('<div class="hint-enemy">⚠ 敵が' + isoTag + '「' + plateName(bestFocusPlayer) + '」に集中攻撃 (敵×' + fAttackers.length + ')！</div>');
         render();
         scheduleAi(function () {
           if (phase !== 'enemy') return;
@@ -3767,7 +3962,7 @@
       if (en.retreating && en.baseHealLeft > 0) {
         if (isOnOwnBase(en)) {
           en.acted = true;
-          updateInfoBar('<div class="hint-enemy">⚠ ' + en.name + 'は拠点で回復待機中…</div>');
+          updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'は拠点で回復待機中…</div>');
           showPopups([{ x: en.x, y: en.y - en.radius - 18, text: '回復待機', color: '#4ade80', size: 13 }], {}, 650);
           render();
           scheduleAi(processEnemyStep, AI_STEP_MS);
@@ -3804,7 +3999,7 @@
           en.y = finalRetreat.y;
         }
         en.acted = true;
-        updateInfoBar('<div class="hint-enemy">⚠ ' + en.name + 'が負傷のため拠点へ撤退！(残1)</div>');
+        updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'が負傷のため拠点へ撤退！(残1)</div>');
         showPopups([{ x: en.x, y: en.y - en.radius - 18, text: '撤退!', color: '#fb923c', size: 15 }], {}, 700);
         render();
         scheduleAi(processEnemyStep, AI_STEP_MS);
@@ -3867,17 +4062,17 @@
       if (bestTarget && isInAttackCircle(en, bestTarget)) {
         var grp = enemyFocusMap[bestTarget.id] || [];
         if (grp.length >= 2) {
-          updateInfoBar('<div class="hint-enemy">⚠ ' + en.name + 'が包囲に合流！集中攻撃準備 (敵×' + grp.length + ')</div>');
+          updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'が包囲に合流！集中攻撃準備 (敵×' + grp.length + ')</div>');
           render();
           scheduleAi(processEnemyStep, AI_STEP_MS);
           return;
         }
         var tgtIso = getSupportInfo(bestTarget).rawCount === 0 ? '孤立した' : '';
-        updateInfoBar('<div class="hint-enemy">' + en.name + 'が' + tgtIso + bestTarget.name + 'を攻撃！</div>');
+        updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が' + tgtIso + plateName(bestTarget) + 'を攻撃！</div>');
         performAttack(en, bestTarget);
       } else {
         en.acted = true;
-        updateInfoBar('<div class="hint-enemy">' + en.name + 'が移動中…</div>');
+        updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が移動中…</div>');
       }
 
       updateAllMaps();
@@ -3889,8 +4084,71 @@
     scheduleAi(processEnemyStep, enemyHealed ? 650 : 300);
   }
 
+  // ==================== Scenario (synopsis + dialogue) ====================
+  // Chapter data carries synopsis / talkBefore / talkAfter; lines are
+  // [speaker, text] pairs shown one at a time, tap to advance, skip anytime.
+  var storyState = null; // { title, synopsis, lines, step, onDone } step -1 = synopsis
+
+  function renderStory() {
+    var st = storyState;
+    document.getElementById('story-title').textContent = st.title;
+    var syn = document.getElementById('story-synopsis');
+    syn.textContent = st.synopsis || '';
+    syn.style.display = st.synopsis ? 'block' : 'none';
+    var talk = document.getElementById('story-talk');
+    if (st.step < 0) {
+      talk.style.display = 'none';
+    } else {
+      talk.style.display = 'block';
+      var line = st.lines[st.step];
+      var speaker = document.getElementById('story-speaker');
+      speaker.textContent = line[0];
+      speaker.className = 'story-speaker' + (ENEMY_SPEAKERS[line[0]] ? ' enemy' : '');
+      document.getElementById('story-line').textContent = '「' + line[1] + '」';
+    }
+    var dots = document.getElementById('story-dots');
+    var total = st.lines.length + (st.synopsis ? 1 : 0);
+    var pos = st.step + (st.synopsis ? 1 : 0);
+    var html = '';
+    for (var i = 0; i < total; i++) html += '<i' + (i === pos ? ' class="on"' : '') + '></i>';
+    dots.innerHTML = html;
+  }
+
+  function showStory(title, synopsis, lines, onDone) {
+    if (!synopsis && (!lines || lines.length === 0)) {
+      if (onDone) onDone();
+      return;
+    }
+    storyState = {
+      title: title, synopsis: synopsis || null, lines: lines || [],
+      step: synopsis ? -1 : 0, onDone: onDone || null
+    };
+    renderStory();
+    document.getElementById('story-overlay').classList.add('show');
+  }
+
+  function finishStory() {
+    if (!storyState) return;
+    var cb = storyState.onDone;
+    storyState = null;
+    document.getElementById('story-overlay').classList.remove('show');
+    if (cb) cb();
+  }
+
+  function advanceStory() {
+    if (!storyState) return;
+    storyState.step++;
+    if (storyState.step >= storyState.lines.length) finishStory();
+    else renderStory();
+  }
+
+  function showChapterIntro() {
+    var ch = CHAPTERS[currentChapterIdx];
+    showStory(ch.title, ch.synopsis, ch.talkBefore, null);
+  }
+
   // ==================== Chapter Loading & Modal ====================
-  function loadChapter(idx, carryProgress) {
+  function loadChapter(idx, carryProgress, showIntro) {
     clearAiTimers();
     if (popupTimer) {
       clearTimeout(popupTimer);
@@ -3911,6 +4169,11 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
+    if (ch.bossName) {
+      for (var bi = 0; bi < units.length; bi++) {
+        if (units[bi].team === 'enemy' && units[bi].cls === 'demon') units[bi].charName = ch.bossName;
+      }
+    }
     threatIds = {};
     baseStock = { player: ch.stock[0], enemy: ch.stock[1] };
     syncBaseStock('player');
@@ -3934,12 +4197,15 @@
 
     document.getElementById('result-overlay').classList.remove('show');
     document.getElementById('chapter-overlay').classList.remove('show');
+    storyState = null;
+    document.getElementById('story-overlay').classList.remove('show');
 
     updateAllMaps();
     updateHeader();
     syncBattleBgm(); // no-op on the title screen and when the scene is unchanged
     updateInfoBar('<div class="hint">勝利条件: ' + ch.goal.text + ' ／ ' + ch.story + '</div>');
     render();
+    if (showIntro) showChapterIntro();
   }
 
   function openChapterSelect() {
@@ -3953,7 +4219,7 @@
         btn.innerHTML = '<b>' + ch.title + '</b><span>' + ch.desc + '</span>';
         btn.addEventListener('click', function () {
           startGame(); // picking a chapter from the title screen starts play
-          loadChapter(idx, true);
+          loadChapter(idx, true, true);
         });
         list.appendChild(btn);
       })(i);
@@ -3987,7 +4253,7 @@
       if (phase === 'player') runEnemyTurn();
     });
     document.getElementById('btn-reset').addEventListener('click', function () {
-      loadChapter(currentChapterIdx, true);
+      loadChapter(currentChapterIdx, true, true);
     });
     document.getElementById('btn-chapters').addEventListener('click', openChapterSelect);
     document.getElementById('btn-res-chapters').addEventListener('click', function () {
@@ -4012,7 +4278,7 @@
     document.getElementById('btn-confirm-reset').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.remove('show');
       startGame();
-      loadChapter(0, false);
+      loadChapter(0, false, true);
     });
     document.getElementById('confirm-overlay').addEventListener('click', function (e) {
       if (e.target === this) this.classList.remove('show');
@@ -4020,12 +4286,29 @@
     document.getElementById('btn-close-chapters').addEventListener('click', function () {
       document.getElementById('chapter-overlay').classList.remove('show');
     });
+    document.getElementById('story-overlay').addEventListener('click', function (e) {
+      if (e.target && e.target.id === 'btn-story-skip') return;
+      advanceStory();
+    });
+    document.getElementById('btn-story-skip').addEventListener('click', function (e) {
+      e.stopPropagation();
+      finishStory();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (!storyState) return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        advanceStory();
+      } else if (e.key === 'Escape') {
+        finishStory();
+      }
+    });
     document.getElementById('btn-retry').addEventListener('click', function () {
-      loadChapter(currentChapterIdx, true);
+      loadChapter(currentChapterIdx, true, true);
     });
     document.getElementById('btn-next').addEventListener('click', function () {
       if (currentChapterIdx < CHAPTERS.length - 1) {
-        loadChapter(currentChapterIdx + 1, true);
+        loadChapter(currentChapterIdx + 1, true, true);
       }
     });
 
