@@ -33,17 +33,22 @@
     flex-direction: column;
   }
 
-  /* Slim top header (~34px) */
+  /* Top header: height follows its content (1 row wide, 2 rows narrow).
+     It is a normal flex item above <main>, so it can never overlap the field:
+     when it grows, the battlefield below shrinks instead. */
   header {
-    height: 34px;
-    flex-shrink: 0;
+    min-height: 34px;
+    flex: 0 0 auto;
     background: var(--navy-panel);
     border-bottom: 1px solid var(--gold);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    padding: 0 5px;
-    gap: 3px;
+    padding: calc(4px + env(safe-area-inset-top, 0px)) 5px 4px;
+    gap: 3px 6px;
+    position: relative;
+    z-index: 5;
   }
 
   .head-left {
@@ -51,7 +56,7 @@
     align-items: center;
     gap: 4px;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 240px;
   }
 
   .phase-badge {
@@ -72,12 +77,14 @@
   }
 
   .chapter-title {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 800;
     color: var(--gold-light);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.3;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .alive-badge {
@@ -92,8 +99,11 @@
 
   .head-btns {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 3px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   button {
@@ -185,39 +195,63 @@
     font-size: 9px;
   }
 
-  /* Keep the chapter title readable beside the BGM toggle on phones */
-  @media (max-width: 430px) {
-    header { padding: 0 3px; gap: 2px; }
-    .head-left { gap: 3px; }
-    .head-btns { gap: 2px; }
-    header button { padding: 3px 2px; font-size: 8.5px; }
-    #btn-bgm { min-width: 40px; font-size: 8px; padding: 3px 1px; }
-    .chapter-title { font-size: 9px; }
-    .phase-badge, .alive-badge { padding: 1px 3px; }
+  /* Narrow widths (Space pane / phones): two-row header so the chapter
+     title + victory condition and every button stay fully readable.
+     The header grows downward in flow and <main> shrinks to match. */
+  @media (max-width: 640px) {
+    header {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      gap: 4px;
+      padding-left: 6px;
+      padding-right: 6px;
+      padding-bottom: 5px;
+    }
+    .head-left { flex: 0 0 auto; width: 100%; gap: 5px; }
+    .chapter-title { font-size: 11.5px; }
+    .phase-badge, .alive-badge { font-size: 9.5px; padding: 2px 5px; flex-shrink: 0; }
+    .head-btns { width: 100%; flex-wrap: nowrap; gap: 4px; }
+    .head-btns button { flex: 1 1 0; min-width: 0; padding: 5px 2px; font-size: 10px; }
+    .head-btns #btn-cancel { flex: 1.55 1 0; }
+    #btn-bgm { min-width: 0; }
+  }
+  @media (max-width: 360px) {
+    .chapter-title { font-size: 10.5px; }
+    .head-btns button { font-size: 9.5px; padding: 5px 1px; }
   }
 
   main {
-    flex: 1;
+    flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
     width: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 2px;
     position: relative;
+    overflow: hidden;
   }
 
   #canvas-wrap {
     width: 100%;
     height: 100%;
+    min-width: 0;
+    min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
   }
 
   canvas {
-    width: 100%;
-    height: 100%;
+    /* Fit the whole 390x680 field inside the space left between header
+       and footer, preserving its ratio (letterboxed, never cropped). */
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    aspect-ratio: 390 / 680;
     display: block;
     border: 1.5px solid var(--gold);
     border-radius: 6px;
@@ -225,13 +259,13 @@
     touch-action: none;
   }
 
-  /* Slim bottom bar (~58px) */
+  /* Bottom info bar (~58px, grows in flow if its content needs more) */
   footer {
-    height: 58px;
-    flex-shrink: 0;
+    min-height: 58px;
+    flex: 0 0 auto;
     background: var(--navy-panel);
     border-top: 1px solid var(--gold);
-    padding: 3px 7px;
+    padding: 3px 7px max(3px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
     display: flex;
     flex-direction: column;
     justify-content: center;
