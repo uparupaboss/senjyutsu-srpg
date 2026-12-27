@@ -718,7 +718,7 @@
   <!-- Chapter Select Overlay (All 6 Chapters) -->
   <div id="chapter-overlay" class="overlay">
     <div class="modal-card">
-      <h2 class="modal-title">章を選択（全6章）</h2>
+      <h2 class="modal-title">章を選択</h2>
       <div id="chapter-list" class="chapter-list"></div>
       <div class="modal-btns">
         <button id="btn-full-reset">Lv初期化</button>
@@ -1101,7 +1101,7 @@
   var SUPPORT_DEF_CAP = 2;     // capped at +2
 
   // Level Up & EXP constants
-  var MAX_LV = 5;
+  var MAX_LV = 10;
   var EXP_TO_LEVEL = 100;
   var EXP_ATTACK = 35;
   var EXP_DEFEAT = 65;
@@ -1279,6 +1279,7 @@
   var CHAPTERS = [
     {
       title: '第1章「平原の遭遇戦」',
+      goal: {type:'all',text:'敵を全滅'}, stock: [3, 2],
       shortTitle: '第1章 平原の遭遇戦',
       story: '連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有',
       desc: '平原と中央の砦。敵: 歩×2・鎧・術(4)',
@@ -1298,6 +1299,7 @@
     },
     {
       title: '第2章「森の伏兵」',
+      goal: {type:'break',text:'敵拠点へ突破'}, stock: [3, 2],
       shortTitle: '第2章 森の伏兵',
       story: '深い森を抜ける街道。連携は最大2体分(攻+30%・守+2)。',
       desc: '左右に大森林。敵: 騎×2・弓×2・鎧(5)',
@@ -1324,6 +1326,7 @@
     },
     {
       title: '第3章「川辺の橋渡し」',
+      goal: {type:'defend',text:'6ターン防衛',turns:6}, stock: [3, 3],
       shortTitle: '第3章 川辺の橋渡し',
       story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
@@ -1354,6 +1357,7 @@
     },
     {
       title: '第4章「双城の挟撃」',
+      goal: {type:'all',text:'敵を全滅'}, stock: [3, 4],
       shortTitle: '第4章 双城の挟撃',
       story: '東西にそびえる双子の砦。回復を使い切った敵はもう引かない。',
       desc: '左右に砦(守+3)。敵: 騎×2・弓・歩・術(5)',
@@ -1377,6 +1381,7 @@
     },
     {
       title: '第5章「竜の巣窟」',
+      goal: {type:'boss',text:'ドラゴン撃破',cls:'dragon'}, stock: [4, 3],
       shortTitle: '第5章 竜の巣窟',
       story: '険しい岩山の先に潜む飛竜。弓の特効と連携で射落とせ！',
       desc: '岩山と飛竜ボス。敵: 竜・弓・術・鎧(4)',
@@ -1399,8 +1404,9 @@
       }
     },
     {
-      title: '終章「魔王城決戦」',
-      shortTitle: '終章 魔王城決戦',
+      title: '第6章「魔王城決戦」',
+      goal: {type:'boss',text:'魔王撃破',cls:'demon'}, stock: [4, 4],
+      shortTitle: '第6章 魔王城決戦',
       story: '玉座の間で双ボス決戦。術・弓の特効と連携を駆使せよ！',
       desc: '双ボス最終決戦。敵: 竜・魔王・術・騎(4)',
       bases: { player: { x: 195, y: 634 }, enemy: { x: 195, y: 58 } },
@@ -1424,6 +1430,64 @@
       }
     }
   ];
+
+
+  // ==================== Chapter packs (data only) ====================
+  // To add a chapter, append one defineChapter() call. Nothing else needs editing.
+  //   goal: 'all' | 'break' | ['defend', turns] | ['boss', cls]
+  //   stock: [player, enemy] supplies / lv: enemy level
+  //   land: [type, x, y, r]  (water: [type, x, y, rx, ry])
+  //   foes: [cls, x, y]
+  function defineChapter(d) {
+    var n = CHAPTERS.length + 1;
+    var g = [].concat(d.goal);
+    var goal = { type: g[0] };
+    if (g[0] === 'all') goal.text = '敵を全滅';
+    if (g[0] === 'break') goal.text = '敵拠点へ突破';
+    if (g[0] === 'defend') { goal.turns = g[1]; goal.text = g[1] + 'ターン防衛'; }
+    if (g[0] === 'boss') { goal.cls = g[1]; goal.text = (g[1] === 'demon' ? '魔王' : 'ドラゴン') + '撃破'; }
+    CHAPTERS.push({
+      title: '第' + n + '章「' + d.name + '」',
+      shortTitle: '第' + n + '章 ' + d.name,
+      story: d.story, desc: d.story, goal: goal, stock: d.stock,
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
+      terrains: d.land.map(function (t) {
+        return t[0] === 'water'
+          ? { type: t[0], x: t[1], y: t[2], rx: t[3], ry: t[4] }
+          : { type: t[0], x: t[1], y: t[2], r: t[3] };
+      }),
+      createUnits: function () {
+        var up = (d.lv || 1) - 1;
+        return makePlayerSquad().concat(d.foes.map(function (f, i) {
+          var u = makeUnit('e' + (i + 1), 'enemy', f[0], f[1], f[2]);
+          u.lv = up + 1;
+          u.maxHp += up * 2; u.hp = u.maxHp;
+          u.atk += up; u.def += Math.floor(up / 2);
+          return u;
+        }));
+      }
+    });
+  }
+
+  // ---- Pack 2: chapters 7-12 ----
+  defineChapter({ name: '荒野の残党', goal: 'all', stock: [3, 3], lv: 2, story: '魔王の残党が荒野に集結した。',
+    land: [['rock',100,330,30],['rock',290,330,30],['bush',195,400,40]],
+    foes: [['knight',90,180],['knight',300,180],['soldier',150,220],['soldier',240,220],['mage',195,130]] });
+  defineChapter({ name: '密林の脱出', goal: 'break', stock: [3, 2], lv: 2, story: '密林を抜けて敵陣の奥へ。',
+    land: [['forest',80,260,70],['forest',310,380,70],['bush',195,320,34]],
+    foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260]] });
+  defineChapter({ name: '湖畔の籠城', goal: ['defend', 6], stock: [4, 2], lv: 3, story: '援軍が来るまで持ちこたえろ。',
+    land: [['water',70,350,70,45],['water',320,350,70,45],['fort',195,470,44]],
+    foes: [['knight',120,180],['knight',270,180],['soldier',195,230],['armor',195,150],['archer',300,110]] });
+  defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 3, story: '重装兵が守る狭い関所。',
+    land: [['rock',60,300,55],['rock',330,300,55],['fort',195,260,40]],
+    foes: [['armor',150,250],['armor',240,250],['mage',110,150],['mage',280,150],['archer',195,110]] });
+  defineChapter({ name: '蒼竜の再来', goal: ['boss', 'dragon'], stock: [4, 3], lv: 4, story: '新たな飛竜が空を覆う。',
+    land: [['water',195,360,80,35],['forest',70,440,45],['fort',195,180,40]],
+    foes: [['dragon',195,178],['knight',90,230],['knight',300,230],['mage',195,100]] });
+  defineChapter({ name: '真魔王の玉座', goal: ['boss', 'demon'], stock: [5, 4], lv: 4, story: '蘇った魔王との最後の戦い。',
+    land: [['fort',195,150,46],['fort',195,480,36],['rock',90,300,30],['rock',300,300,30]],
+    foes: [['demon',195,148],['dragon',95,200],['armor',195,260],['mage',300,190],['archer',320,110]] });
 
   // ==================== State ====================
   var canvas = null;
@@ -1602,7 +1666,6 @@
   }
 
   // Supplies: each base shares one healing stock per chapter
-  var BASE_STOCK = [[3,2],[3,2],[3,3],[3,4],[4,3],[4,4]];
   var baseStock = { player: 3, enemy: 2 };
 
   function syncBaseStock(team) {
@@ -2605,7 +2668,7 @@
       badge.className = 'phase-badge';
     }
 
-    document.getElementById('chapter-title').textContent = CHAPTERS[currentChapterIdx].shortTitle;
+    document.getElementById('chapter-title').textContent = CHAPTERS[currentChapterIdx].shortTitle + '｜' + CHAPTERS[currentChapterIdx].goal.text;
 
     var pAlive = units.filter(function (u) { return u.team === 'player' && u.hp > 0; }).length;
     var eAlive = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; }).length;
@@ -3097,6 +3160,7 @@
       updateInfoBar();
       render();
       updateCancelButton();
+      checkVictoryOrDefeat(); // breakthrough goal can be met by moving
     }
   }
 
@@ -3119,12 +3183,26 @@
   }
 
   // ==================== Victory / Defeat ====================
+  function isGoalReached() {
+    var g = CHAPTERS[currentChapterIdx].goal;
+    if (g.type === 'break') {
+      return units.some(function (u) {
+        return u.team === 'player' && u.hp > 0 && dist(u.x, u.y, bases.enemy.x, bases.enemy.y) <= BASE_HEAL_RADIUS;
+      });
+    }
+    if (g.type === 'defend') return turn > g.turns;
+    if (g.type === 'boss') {
+      return !units.some(function (u) { return u.team === 'enemy' && u.cls === g.cls && u.hp > 0; });
+    }
+    return false;
+  }
+
   function checkVictoryOrDefeat() {
     var playersLeft = units.some(function (u) { return u.team === 'player' && u.hp > 0; });
     var enemiesLeft = units.some(function (u) { return u.team === 'enemy' && u.hp > 0; });
     var nextBtn = document.getElementById('btn-next');
 
-    if (!enemiesLeft) {
+    if (playersLeft && (!enemiesLeft || isGoalReached())) {
       savePlayerProgress();
       committedProgress = JSON.parse(JSON.stringify(playerProgress));
       writeSave(Math.min(currentChapterIdx + 1, CHAPTERS.length - 1));
@@ -3135,7 +3213,7 @@
       document.getElementById('result-title').textContent = isFinal ? '全章クリア！' : '章クリア！';
       document.getElementById('result-title').style.color = '#ffe066';
       document.getElementById('result-desc').textContent = isFinal
-        ? '魔王と飛竜を撃破しました！\n全章クリア！おめでとう！（ターン ' + turn + '）'
+        ? '魔王を撃破しました！\n全章クリア！おめでとう！（ターン ' + turn + '）'
         : CHAPTERS[currentChapterIdx].title + ' を突破！（ターン ' + turn + '）\nLv・EXPは次の章へ引き継がれます。';
       nextBtn.style.display = isFinal ? 'none' : 'block';
       document.getElementById('result-overlay').classList.add('show');
@@ -3261,6 +3339,7 @@
         applySagePassiveHeal();
         updateAllMaps();
         updateHeader();
+        if (checkVictoryOrDefeat()) return; // defense goal
         syncBattleBgm(); // back to the field scene for the player turn
         updateInfoBar();
         render();
@@ -3419,7 +3498,7 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
-    baseStock = { player: BASE_STOCK[idx][0], enemy: BASE_STOCK[idx][1] };
+    baseStock = { player: ch.stock[0], enemy: ch.stock[1] };
     syncBaseStock('player');
     syncBaseStock('enemy');
     turn = 1;
@@ -3445,7 +3524,7 @@
     updateAllMaps();
     updateHeader();
     syncBattleBgm(); // no-op on the title screen and when the scene is unchanged
-    updateInfoBar('<div class="hint">' + ch.story + '</div>');
+    updateInfoBar('<div class="hint">勝利条件: ' + ch.goal.text + ' ／ ' + ch.story + '</div>');
     render();
   }
 
