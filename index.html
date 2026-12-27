@@ -721,6 +721,7 @@
       <h2 class="modal-title">章を選択</h2>
       <div id="chapter-list" class="chapter-list"></div>
       <div class="modal-btns">
+        <button id="btn-se">効果音</button>
         <button id="btn-full-reset">Lv初期化</button>
         <button id="btn-close-chapters" class="primary">閉じる</button>
       </div>
@@ -2899,6 +2900,7 @@
   }
 
   function performAttack(atk, def) {
+    attackSound(atk.cls);
     var res = calcDamage(atk, def);
     def.hp = Math.max(0, def.hp - res.dmg);
     var defeated = def.hp <= 0;
@@ -2932,6 +2934,7 @@
   }
 
   function performFocusAttack(enemy, participants) {
+    participants.forEach(function (a, i) { setTimeout(function () { attackSound(a.cls); }, i * 110); });
     var count = participants.length;
     var baseSum = 0;
     var anyEff = false;
@@ -2965,6 +2968,7 @@
   }
 
   function performEnemyFocusAttack(playerTarget, participants) {
+    participants.forEach(function (a, i) { setTimeout(function () { attackSound(a.cls); }, i * 110); });
     var count = participants.length;
     var baseSum = 0;
     var anyEff = false;
@@ -3053,6 +3057,7 @@
         isDragging = true;
         dropState = 'idle';
         pendingMoveSnapshot = captureSnapshot(hitUnit.name + 'の移動');
+        walkStart(hitUnit);
         if (canvas.setPointerCapture) {
           try { canvas.setPointerCapture(evt.pointerId); } catch (err) {}
         }
@@ -3095,6 +3100,110 @@
     updateCancelButton();
   }
 
+
+  // ==================== Sound effects (WebAudio synthesis, no files) ====================
+  var SE_KEY = 'senjyutsu-srpg-se';
+  var seOn = true; try { seOn = localStorage.getItem(SE_KEY) !== 'off'; } catch (e) {}
+  var ac = null, noiseBuf = null, seOut = null;
+  var walk = { x: 0, y: 0, d: 0, n: 0 };
+
+  function audio() {
+    if (!seOn) return null;
+    try {
+      if (!ac) {
+        ac = new (window.AudioContext || window.webkitAudioContext)();
+        noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+        var ch = noiseBuf.getChannelData(0);
+        for (var i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+        seOut = ac.createDynamicsCompressor();
+        seOut.connect(ac.destination);
+      }
+      if (ac.state !== 'running') ac.resume();
+    } catch (e) { return null; }
+    return ac;
+  }
+  function env(src, vol, t, dur, filter) {
+    var g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    if (filter) { src.connect(filter); filter.connect(g); } else src.connect(g);
+    g.connect(seOut);
+  }
+  // filtered noise: cloth, leaves, water, hoof clicks
+  function hiss(type, freq, q, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0);
+    var src = ac.createBufferSource(), f = ac.createBiquadFilter();
+    src.buffer = noiseBuf; f.type = type; f.frequency.value = freq * (0.9 + Math.random() * 0.2); f.Q.value = q;
+    env(src, vol, t, dur, f);
+    src.start(t, Math.random() * 0.5, dur + 0.02);
+  }
+  // pitched tone sliding f1 -> f2: thuds, creaks, metal
+  function tone(wave, f1, f2, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0), o = ac.createOscillator();
+    var k = 0.93 + Math.random() * 0.14;
+    o.type = wave;
+    o.frequency.setValueAtTime(f1 * k, t);
+    o.frequency.exponentialRampToValueAtTime(f2 * k, t + dur);
+    env(o, vol, t, dur);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+
+  // stride = drag distance per step, so faster dragging sounds faster
+  var STRIDE = { knight: 30, soldier: 20, archer: 17, armor: 24, mage: 22, giant: 34, dragon: 40, demon: 30 };
+  function stepSound(u) {
+    if (!audio()) return;
+    var c = u.cls;
+    if (c === 'knight') {          // gallop: three hoofbeats
+      [0, 0.075, 0.15].forEach(function (d, i) {
+        hiss('bandpass', i === 2 ? 700 : 950, 7, 0.7, 0.05, d);
+        tone('sine', 150, 70, 0.3, 0.07, d);
+      });
+      if (walk.n % 6 === 0) tone('triangle', 2100, 1700, 0.03, 0.12);      // bridle jingle
+    } else if (c === 'soldier') {  // boots + creaking mail
+      hiss('lowpass', 600, 1, 0.45, 0.09);
+      hiss('highpass', 4500, 1, 0.09, 0.07, 0.03);
+      if (walk.n % 2) tone('sawtooth', 380, 520, 0.035, 0.11, 0.02);
+    } else if (c === 'armor') {    // heavy plate
+      tone('sine', 110, 50, 0.6, 0.13);
+      tone('square', 620, 590, 0.045, 0.09, 0.02);
+      tone('square', 933, 900, 0.03, 0.12, 0.02);
+      tone('sawtooth', 190, 260, 0.05, 0.14, 0.06);
+    } else if (c === 'archer') {   // light step + quiver rattle
+      hiss('bandpass', 1400, 1.5, 0.25, 0.05);
+      if (walk.n % 3 === 0) { tone('triangle', 900, 700, 0.07, 0.03, 0.02); tone('triangle', 1100, 850, 0.06, 0.03, 0.06); }
+    } else if (c === 'mage') {     // robe swish + staff chime
+      hiss('bandpass', 2600, 0.8, 0.14, 0.16);
+      if (walk.n % 4 === 0) { tone('sine', 1568, 1560, 0.06, 0.4); tone('sine', 2349, 2340, 0.035, 0.4, 0.03); }
+    } else if (c === 'dragon') {   // wing beat
+      hiss('lowpass', 420, 2, 0.8, 0.28);
+    } else {                       // giant / demon: ground shake
+      tone('sine', 85, 32, 0.9, 0.25);
+      hiss('lowpass', 220, 1, 0.6, 0.2);
+    }
+    var terrain = getTerrainAt(u.x, u.y);
+    var type = terrain && terrain.type ? terrain.type : terrain;
+    if (c !== 'dragon') {
+      if (type === 'water') hiss('bandpass', 1100, 1, 0.35, 0.18, 0.02);
+      if (type === 'forest' || type === 'bush') hiss('highpass', 3000, 0.7, 0.14, 0.13);
+    }
+  }
+  function walkStart(u) { walk.x = u.x; walk.y = u.y; walk.d = 0; walk.n = 0; stepSound(u); }
+  function walkMove(u) {
+    walk.d += dist(walk.x, walk.y, u.x, u.y); walk.x = u.x; walk.y = u.y;
+    if (walk.d >= (STRIDE[u.cls] || 22)) { walk.d = 0; walk.n++; stepSound(u); }
+  }
+  function enemyWalk(u) {
+    [0, 130, 260].forEach(function (ms) { setTimeout(function () { walk.n++; stepSound(u); }, ms); });
+  }
+  function placeSound() { if (audio()) { tone('sine', 320, 160, 0.3, 0.09); tone('triangle', 660, 660, 0.08, 0.07, 0.05); } }
+  function attackSound(cls) {
+    if (!audio()) return;
+    if (cls === 'archer') { tone('triangle', 420, 180, 0.3, 0.12); hiss('highpass', 2500, 1, 0.25, 0.15, 0.06); }
+    else if (cls === 'mage') { tone('sawtooth', 200, 1200, 0.1, 0.3); hiss('bandpass', 1800, 2, 0.4, 0.3, 0.1); }
+    else { hiss('bandpass', 3200, 2, 0.4, 0.1); tone('square', 1300, 900, 0.08, 0.1, 0.05); tone('sine', 140, 50, 0.6, 0.15, 0.08); }
+  }
+
   function onPointerMove(evt) {
     if (!isDragging || !selected || !rayCache) return;
     evt.preventDefault();
@@ -3107,6 +3216,7 @@
     if (!res.blocked) {
       selected.x = res.x;
       selected.y = res.y;
+      walkMove(selected);
     }
     collidedUnitIds = res.bumpedIds;
     if (res.collided) collidedUnitIds[selected.id] = true;
@@ -3145,6 +3255,7 @@
           selected.moved = true;
           selected.moveOrigin = { x: rayCache.ox, y: rayCache.oy };
           pushUndoSnapshot(pendingMoveSnapshot);
+          placeSound();
         } else {
           // Barely moved (tap to inspect / dragged back): snap to the start
           // spot so no movement is gained, and the unit may still be dragged.
@@ -3384,6 +3495,7 @@
           }
         }
 
+        enemyWalk(en);
         var finalRetreat = resolveCollision(bestRetreat.x, bestRetreat.y, en, function (px, py) {
           return clampToRayCache(px, py, enCache);
         });
@@ -3440,6 +3552,7 @@
       }
 
       if (bestPos) {
+        enemyWalk(en);
         var finalAi = resolveCollision(bestPos.x, bestPos.y, en, function (px, py) {
           return clampToRayCache(px, py, enCache);
         });
@@ -3580,6 +3693,15 @@
       document.getElementById('result-overlay').classList.remove('show');
       openChapterSelect();
     });
+    var seBtn = document.getElementById('btn-se');
+    function seLabel() { seBtn.textContent = '効果音 ' + (seOn ? 'ON' : 'OFF'); }
+    seLabel();
+    seBtn.addEventListener('click', function () {
+      seOn = !seOn; seLabel();
+      try { localStorage.setItem(SE_KEY, seOn ? 'on' : 'off'); } catch (e) {}
+      placeSound();
+    });
+    document.addEventListener('pointerdown', function () { audio(); }, true);
     document.getElementById('btn-full-reset').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.add('show');
     });
