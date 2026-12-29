@@ -4066,7 +4066,7 @@
       skillBtn.addEventListener('click', function () {
         if (!selected || selected.skillUsed) return;
         pushUndo(plateName(selected) + 'のスキル');
-        selected.skillUsed = true;
+        useSkill(selected);
         if (selected.cls === 'armor') {
           selected.guarding = true; // does not consume the action
           updateInfoBar();
@@ -4213,7 +4213,7 @@
     }
 
     if (defeated && atk.team === 'player' && atk.cls === 'knight' && !atk.skillUsed && atk.hp > 0) {
-      atk.skillUsed = true;
+      useSkill(atk);
       atk.acted = false; atk.moved = false; atk.moveOrigin = null;
       pops.push({ x: atk.x, y: atk.y - atk.radius - 56, text: '再行動!', color: '#7dd3fc', size: 17, delay: hitMs });
     }
@@ -5249,7 +5249,7 @@
       var bossWarn = (bossName && BOSS_SKILLS[bossName])
         ? '\n⚠ ' + bossName + '固有「' + BOSS_SKILLS[bossName].name + '」：HP半分以下で次の敵ターンに発動。' + BOSS_SKILLS[bossName].desc
         : '';
-      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + bossWarn + '\nDEBUG: Lv-/Lv+でレベル変更';
+      document.getElementById('sortie-info').textContent = (hardOn() ? '【高難度】' : '') + 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + bossWarn + '\nDEBUG: Lv-/Lv+でレベル変更';
       document.getElementById('btn-sortie-go').disabled = !cost || cost > SORTIE_CAP;
       document.getElementById('btn-sortie-place').disabled = !cost || cost > SORTIE_CAP;
       list.innerHTML = '';
@@ -5594,6 +5594,31 @@
     return '★★★'.slice(0, n) + '☆☆☆'.slice(0, 3 - n);
   }
 
+  // ==================== Stage 4: star rewards & hard mode ====================
+  var HARD_KEY = 'senjyutsu-srpg-hard';
+  var REWARDS = [[6, '全員HP+3'], [12, '全員 攻+1'], [18, '全員 守+1'], [24, 'スキル各章2回'], [30, '出撃コスト上限+1']];
+  function totalStars() {
+    var a = readStars();
+    return Object.keys(a).reduce(function (n, k) { return n + (a[k] || 0); }, 0);
+  }
+  function hardUnlocked() { return !!readStars()[CHAPTERS.length - 1]; }
+  function hardOn() { try { return hardUnlocked() && localStorage.getItem(HARD_KEY) === 'on'; } catch (e) { return false; } }
+  function skillLimit() { return totalStars() >= 24 ? 2 : 1; }
+  function useSkill(u) { u.skillUses = (u.skillUses || 0) + 1; u.skillUsed = u.skillUses >= skillLimit(); }
+  function applyStage4() {
+    var n = totalStars(), hard = hardOn();
+    SORTIE_CAP = 5 + (n >= 30 ? 1 : 0);
+    units.forEach(function (u) {
+      if (u.team === 'player') {
+        if (n >= 6) { u.maxHp += 3; u.hp += 3; }
+        if (n >= 12) u.atk += 1;
+        if (n >= 18) u.def += 1;
+      } else if (hard) {
+        u.maxHp = Math.round(u.maxHp * 1.25); u.hp = u.maxHp; u.atk += 2;
+      }
+    });
+  }
+
   function loadChapter(idx, carryProgress, showIntro) {
     clearAiTimers();
     if (popupTimer) {
@@ -5624,6 +5649,7 @@
       });
     }
     fillRoster();
+    applyStage4();
     sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
     document.getElementById('sortie-overlay').classList.remove('show');
     if (ch.bossName) {
@@ -5673,6 +5699,22 @@
   function openChapterSelect() {
     var list = document.getElementById('chapter-list');
     list.innerHTML = '';
+    var n = totalStars();
+    var info = document.createElement('div');
+    info.className = 'chapter-opt';
+    info.innerHTML = '<b>★合計 ' + n + '/' + CHAPTERS.length * 3 + '</b>' + REWARDS.map(function (r) {
+      return '<span>' + (n >= r[0] ? '✓ ' : '🔒 ') + '★' + r[0] + '：' + r[1] + '</span>';
+    }).join('') + '<span>強化は次に始める章から反映</span>';
+    list.appendChild(info);
+    var mode = document.createElement('button');
+    mode.className = 'chapter-opt' + (hardOn() ? ' active' : '');
+    mode.disabled = !hardUnlocked();
+    mode.innerHTML = '<b>高難度モード：' + (hardOn() ? 'ON' : 'OFF') + '</b><span>' + (hardUnlocked() ? '敵のHP1.25倍・攻+2（章を選び直すと反映）' : '最終章クリアで解放') + '</span>';
+    mode.addEventListener('click', function () {
+      try { localStorage.setItem(HARD_KEY, hardOn() ? 'off' : 'on'); } catch (e) {}
+      openChapterSelect();
+    });
+    list.appendChild(mode);
     for (var i = 0; i < CHAPTERS.length; i++) {
       (function (idx) {
         var ch = CHAPTERS[idx];
