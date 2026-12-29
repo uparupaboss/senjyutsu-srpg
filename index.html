@@ -866,6 +866,15 @@
   </div>
 
   <!-- Chapter Select Overlay (All 6 Chapters) -->
+  <div id="sortie-overlay" class="overlay" style="z-index:28">
+    <div class="modal-card">
+      <h2 class="modal-title">出撃メンバー選択</h2>
+      <p id="sortie-info" class="modal-desc"></p>
+      <div id="sortie-list" class="chapter-list"></div>
+      <div class="modal-btns"><button id="btn-sortie-back">章選択</button><button id="btn-sortie-go" class="primary">出撃</button></div>
+    </div>
+  </div>
+
   <div id="chapter-overlay" class="overlay">
     <div class="modal-card">
       <h2 class="modal-title">章を選択</h2>
@@ -1312,7 +1321,7 @@
       });
     }
     syncBattleBgm();
-    if (withIntro) showChapterIntro();
+    if (withIntro) { showChapterIntro(); openSortie(); }
   }
 
   function initBgm() {
@@ -3619,6 +3628,13 @@
       rightHtml = '<span class="status-msg">★集中可!</span>';
     }
 
+    var skill = '';
+    if (rightHtml && selected.team === 'player' && !selected.acted && dropState === 'dropped' && !selected.skillUsed) {
+      if (selected.cls === 'armor') skill = 'かばう';
+      if (selected.cls === 'archer' && lockedTarget) skill = '狙撃';
+    }
+    if (skill) rightHtml = rightHtml.replace('<div class="act-btns">', '<div class="act-btns"><button id="btn-skill" class="focus-btn">' + skill + '</button>');
+
     var selSup = getSupportInfo(selected);
     var dispAtk = Math.round(selected.atk * selSup.atkMult);
     var dispDef = selected.def + selSup.defBonus;
@@ -3657,6 +3673,23 @@
         if (selected && lockedTarget && focusMap[lockedTarget.id] && focusMap[lockedTarget.id].length >= 2) {
           pushUndo('集中攻撃');
           performFocusAttack(lockedTarget, focusMap[lockedTarget.id]);
+          clearSelectionAndCheckTurn();
+        }
+      });
+    }
+
+    var skillBtn = document.getElementById('btn-skill');
+    if (skillBtn) {
+      skillBtn.addEventListener('click', function () {
+        if (!selected || selected.skillUsed) return;
+        pushUndo(plateName(selected) + 'のスキル');
+        selected.skillUsed = true;
+        if (selected.cls === 'armor') {
+          selected.guarding = true; // does not consume the action
+          updateInfoBar();
+          render();
+        } else {
+          performAttack(selected, lockedTarget, true);
           clearSelectionAndCheckTurn();
         }
       });
@@ -3742,7 +3775,7 @@
     }
   }
 
-  function performAttack(atk, def) {
+  function performAttack(atk, def, snipe) {
     attackSound(atk.cls);
     var res = calcDamage(atk, def);
     def.hp = Math.max(0, def.hp - res.dmg);
@@ -3760,7 +3793,7 @@
     pops.push({ x: def.x, y: def.y - 14, text: '-' + res.dmg, color: res.effective ? '#ffdd55' : '#ffffff', size: 22, delay: hitMs });
 
     var countered = false;
-    if (!defeated && isInAttackCircle(def, atk)) {
+    if (!snipe && !defeated && isInAttackCircle(def, atk)) {
       countered = true;
       var cRes = calcDamage(def, atk);
       atk.hp = Math.max(0, atk.hp - cRes.dmg);
@@ -3783,6 +3816,12 @@
       var popsBefore = pops.length;
       awardExp(atk, defeated ? EXP_DEFEAT : EXP_ATTACK, pops);
       for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = hitMs + 160;
+    }
+
+    if (defeated && atk.team === 'player' && atk.cls === 'knight' && !atk.skillUsed && atk.hp > 0) {
+      atk.skillUsed = true;
+      atk.acted = false; atk.moved = false; atk.moveOrigin = null;
+      pops.push({ x: atk.x, y: atk.y - atk.radius - 56, text: '再行動!', color: '#7dd3fc', size: 17, delay: hitMs });
     }
 
     units = units.filter(function (u) { return u.hp > 0; });
@@ -4337,6 +4376,7 @@
 
     if (playersLeft && !breached && (!enemiesLeft || isGoalReached())) {
       savePlayerProgress();
+      var stars = settleBattle();
       committedProgress = JSON.parse(JSON.stringify(playerProgress));
       writeSave(Math.min(currentChapterIdx + 1, CHAPTERS.length - 1));
       phase = 'ended';
@@ -4361,6 +4401,7 @@
         document.getElementById('result-desc').textContent = isFinal
           ? '大将ジャルクを撃破しました！\n全章クリア！おめでとう！（ターン ' + clearedTurn + '）'
           : clearedTitle + ' を突破！（ターン ' + clearedTurn + '）\nLv・EXPは次の章へ引き継がれます。';
+        document.getElementById('result-desc').textContent += '\n評価 ' + stars;
         nextBtn.style.display = isFinal ? 'none' : 'block';
         document.getElementById('result-overlay').classList.add('show');
         setBgmScene(isFinal ? 'ending' : 'field');
@@ -4470,7 +4511,7 @@
         render();
         scheduleAi(function () {
           if (phase !== 'enemy') return;
-          performEnemyFocusAttack(bestFocusPlayer, fAttackers);
+          performEnemyFocusAttack(guardFor(bestFocusPlayer), fAttackers);
           updateAllMaps();
           updateHeader();
           render();
@@ -4487,6 +4528,7 @@
           units[i].acted = false;
           units[i].moved = false;
           units[i].moveOrigin = null;
+          units[i].guarding = false;
         }
         applyBaseHealing('player');
         applySagePassiveHeal();
@@ -4621,7 +4663,7 @@
         }
         var tgtIso = getSupportInfo(bestTarget).rawCount === 0 ? '孤立した' : '';
         updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が' + tgtIso + plateName(bestTarget) + 'を攻撃！</div>');
-        performAttack(en, bestTarget);
+        performAttack(en, guardFor(bestTarget));
       } else {
         en.acted = true;
         updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が移動中…</div>');
@@ -4700,6 +4742,81 @@
   }
 
   // ==================== Chapter Loading & Modal ====================
+  // ==================== Sortie selection / injuries / stars ====================
+  var SORTIE_CAP = 5, TURN_GOAL = 8, STAR_KEY = 'senjyutsu-srpg-stars';
+  var sortie = [];   // ids chosen for this battle
+  var slots = [[140,560],[62,592],[246,590],[326,596],[195,622],[70,525]];
+
+  function fillRoster() {
+    ['giant', 'knight', 'soldier', 'archer', 'mage', 'armor'].forEach(function (cls, i) {
+      if (units.some(function (u) { return u.team === 'player' && u.cls === cls; })) return;
+      units.push(makeUnit('p_' + cls, 'player', cls, slots[i][0], slots[i][1]));
+    });
+  }
+  function isInjured(cls) { return !!(playerProgress[cls] && playerProgress[cls].injured); }
+
+  function openSortie() {
+    var roster = units.filter(function (u) { return u.team === 'player'; });
+    var picked = {}, used = 0;
+    roster.forEach(function (u) {
+      if (!isInjured(u.cls) && used + u.cost <= SORTIE_CAP) { picked[u.id] = true; used += u.cost; }
+    });
+    var list = document.getElementById('sortie-list');
+    function draw() {
+      var cost = roster.reduce(function (n, u) { return n + (picked[u.id] ? u.cost : 0); }, 0);
+      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存';
+      document.getElementById('btn-sortie-go').disabled = !cost || cost > SORTIE_CAP;
+      list.innerHTML = '';
+      roster.forEach(function (u) {
+        var b = document.createElement('button'), hurt = isInjured(u.cls);
+        b.className = 'chapter-opt' + (picked[u.id] ? ' active' : '');
+        b.disabled = hurt;
+        b.innerHTML = '<b>' + (picked[u.id] ? '✓ ' : '') + dispName(u) + '　コスト' + u.cost + '</b><span>Lv' + u.lv + (hurt ? '｜負傷中（この章は休み）' : (SKILL_TEXT[u.cls] ? '｜' + SKILL_TEXT[u.cls] : '')) + '</span>';
+        b.onclick = function () { picked[u.id] = !picked[u.id]; draw(); };
+        list.appendChild(b);
+      });
+    }
+    document.getElementById('btn-sortie-go').onclick = function () {
+      units = units.filter(function (u) { return u.team !== 'player' || picked[u.id]; });
+      sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
+      document.getElementById('sortie-overlay').classList.remove('show');
+      updateAllMaps(); updateHeader(); updateInfoBar(); render();
+    };
+    draw();
+    document.getElementById('sortie-overlay').classList.add('show');
+  }
+
+  // ==================== Character skills (once per chapter) ====================
+  var SKILL_TEXT = { knight: '撃破後に再行動', armor: 'かばう：味方への攻撃を肩代わり', archer: '狙撃：反撃されない攻撃' };
+  var GUARD_RADIUS = 80;
+  function guardFor(target) {
+    for (var i = 0; i < units.length; i++) {
+      var g = units[i];
+      if (g.guarding && g.hp > 0 && g !== target && g.team === target.team && dist(g.x, g.y, target.x, target.y) <= GUARD_RADIUS) return g;
+    }
+    return target;
+  }
+
+  // ==================== Stars ====================
+  function isDefendChapter() { return CHAPTERS[currentChapterIdx].goal.type === 'defend'; }
+  function starGoalText() { return isDefendChapter() ? '敵を2体撃破' : TURN_GOAL + 'ターン以内'; }
+  function readStars() { try { return JSON.parse(localStorage.getItem(STAR_KEY)) || {}; } catch (e) { return {}; } }
+  function settleBattle() {
+    var alive = units.filter(function (u) { return u.team === 'player' && u.hp > 0; }).map(function (u) { return u.cls; });
+    var foesStart = CHAPTERS[currentChapterIdx].createUnits().filter(function (u) { return u.team === 'enemy'; }).length;
+    var foesLeft = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; }).length;
+    var bonus = isDefendChapter() ? foesStart - foesLeft >= 2 : turn <= TURN_GOAL;
+    var n = 1 + (bonus ? 1 : 0) + (alive.length === sortie.length ? 1 : 0);
+    // fallen members sit out the next chapter
+    Object.keys(playerProgress).forEach(function (cls) {
+      playerProgress[cls].injured = sortie.indexOf(cls) >= 0 && alive.indexOf(cls) < 0;
+    });
+    var all = readStars();
+    all[currentChapterIdx] = Math.max(n, all[currentChapterIdx] || 0);
+    try { localStorage.setItem(STAR_KEY, JSON.stringify(all)); } catch (e) {}
+    return '★★★'.slice(0, n) + '☆☆☆'.slice(0, 3 - n);
+  }
+
   function loadChapter(idx, carryProgress, showIntro) {
     clearAiTimers();
     if (popupTimer) {
@@ -4721,6 +4838,9 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
+    fillRoster();
+    sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
+    document.getElementById('sortie-overlay').classList.remove('show');
     if (ch.bossName) {
       for (var bi = 0; bi < units.length; bi++) {
         if (units[bi].team === 'enemy' && units[bi].cls === 'demon') units[bi].charName = ch.bossName;
@@ -4758,7 +4878,7 @@
     syncBattleBgm(); // no-op on the title screen and when the scene is unchanged
     updateInfoBar('<div class="hint">勝利条件: ' + ch.goal.text + ' ／ ' + ch.story + '</div>');
     render();
-    if (showIntro) showChapterIntro();
+    if (showIntro) { showChapterIntro(); openSortie(); }
   }
 
   function openChapterSelect() {
@@ -4769,7 +4889,7 @@
         var ch = CHAPTERS[idx];
         var btn = document.createElement('button');
         btn.className = 'chapter-opt' + (idx === currentChapterIdx ? ' active' : '');
-        btn.innerHTML = '<b>' + ch.title + '</b><span>' + ch.desc + '</span>';
+        btn.innerHTML = '<b>' + ch.title + ' ' + '★★★'.slice(0, readStars()[idx] || 0) + '</b><span>' + ch.desc + '</span>';
         btn.addEventListener('click', function () {
           startGame(); // picking a chapter from the title screen starts play
           loadChapter(idx, true, true);
@@ -4831,6 +4951,7 @@
     document.getElementById('btn-confirm-cancel').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.remove('show');
     });
+    document.getElementById('btn-sortie-back').addEventListener('click', openChapterSelect);
     document.getElementById('btn-confirm-reset').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.remove('show');
       startGame();
