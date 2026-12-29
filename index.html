@@ -2737,7 +2737,11 @@
     var isBumped = !!collidedUnitIds[u.id];
     var isFlashing = !!hitFlashIds[u.id];
     var showAdvTag = selected && selected.team === 'player' && !selected.acted && !isPlayer && isEffective(selected, u);
-    var isActedDim = u.acted && (isPlayer || phase === 'enemy');
+    // Acted = action finished this turn, whichever path ended it (attack,
+    // wait after moving with no target in range, focus participant, enemy
+    // move/retreat). Both teams dim by the same standard in any phase;
+    // moved-but-not-acted units stay bright with only the dashed ring.
+    var isActedDim = !!u.acted;
 
     // Sprite geometry: feet stand on the foot ring (y = R + 2), body rises
     // above the unit center. Normal units ~64px tall (promoted armor grows
@@ -2788,7 +2792,7 @@
     ctx.beginPath();
     ctx.ellipse(0, R - 1, spr ? sprW * 0.34 : R * 0.84, 6, 0, 0, Math.PI * 2);
     ctx.strokeStyle = u.acted
-      ? 'rgba(120, 124, 110, 0.55)'
+      ? 'rgba(105, 110, 98, 0.85)'
       : (isPlayer ? 'rgba(56, 189, 248, 0.9)' : 'rgba(251, 146, 60, 0.95)');
     ctx.lineWidth = 2.6;
     ctx.stroke();
@@ -2809,15 +2813,16 @@
     }
 
     if (selected && selected.id === u.id) {
-      ring(R + 5, '#ffe066', 3.5);
+      ring(R + 5, u.acted ? 'rgba(168, 162, 130, 0.8)' : '#ffe066', 3.5);
     } else if (isPlayer && u.moved && !u.acted) {
-      // Movement already locked this turn: dashed ring, can still attack/wait
-      ring(R + 4, 'rgba(56, 189, 248, 0.95)', 2.6, [5, 4]);
+      // Movement locked but action not finished: full-brightness sprite with
+      // a dashed ring, distinct from both unacted and acted (dimmed) units.
+      ring(R + 4, 'rgba(56, 189, 248, 0.95)', 3.2, [5, 4]);
     }
 
     if (u.promoted && isPlayer) {
-      ring(R + 6.5, 'rgba(250, 204, 21, 0.85)', 3);
-      ring(R + 10.5, 'rgba(254, 240, 138, 0.42)', 2);
+      ring(R + 6.5, u.acted ? 'rgba(150, 140, 95, 0.55)' : 'rgba(250, 204, 21, 0.85)', 3);
+      ring(R + 10.5, u.acted ? 'rgba(150, 140, 95, 0.3)' : 'rgba(254, 240, 138, 0.42)', 2);
     }
 
     if (spr) {
@@ -2827,8 +2832,8 @@
       if (isFlashing) {
         ctx.filter = 'brightness(2.4) saturate(0.15)';
       } else if (isActedDim) {
-        ctx.globalAlpha = 0.55;
-        ctx.filter = 'grayscale(0.85) brightness(0.8)';
+        ctx.globalAlpha = 0.42;
+        ctx.filter = 'grayscale(1) brightness(0.55) contrast(0.92)';
       }
       ctx.drawImage(spr, -sprW / 2, footY - sprH, sprW, sprH);
       ctx.filter = 'none';
@@ -2839,7 +2844,7 @@
       if (isFlashing) {
         ctx.fillStyle = '#ffffff';
       } else if (isActedDim) {
-        ctx.fillStyle = '#7a7f72';
+        ctx.fillStyle = '#4c5148';
       } else {
         // Hand-painted feel: light from the upper left, blue allies / red-orange foes
         var grad = ctx.createRadialGradient(-R * 0.35, -R * 0.4, R * 0.2, 0, 0, R * 1.15);
@@ -2857,10 +2862,10 @@
       }
       ctx.fill();
       ctx.lineWidth = (isLarge || u.promoted) ? 3.2 : 2.2;
-      ctx.strokeStyle = (isLarge || u.promoted) ? '#facc15' : (isPlayer ? '#eaf6ff' : '#ffedd5');
+      ctx.strokeStyle = isActedDim ? '#8a8f82' : ((isLarge || u.promoted) ? '#facc15' : (isPlayer ? '#eaf6ff' : '#ffedd5'));
       ctx.stroke();
 
-      ctx.fillStyle = isFlashing ? '#111' : '#ffffff';
+      ctx.fillStyle = isFlashing ? '#111' : (isActedDim ? '#c4c8bc' : '#ffffff');
       ctx.font = 'bold ' + (isLarge ? 25 : 18) + 'px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -2873,14 +2878,14 @@
     // Compact LvN badge on player units (bottom-right)
     if (isPlayer) {
       var lvText = 'L' + u.lv;
-      ctx.fillStyle = u.lv >= MAX_LV ? '#facc15' : '#111a2e';
-      ctx.strokeStyle = u.lv >= MAX_LV ? '#4a2e00' : '#f7e39c';
+      ctx.fillStyle = u.acted ? '#3a3f3a' : (u.lv >= MAX_LV ? '#facc15' : '#111a2e');
+      ctx.strokeStyle = u.acted ? '#9aa08e' : (u.lv >= MAX_LV ? '#4a2e00' : '#f7e39c');
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.arc(R - 4, R - 4, 8.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = u.lv >= MAX_LV ? '#1f1400' : '#fde047';
+      ctx.fillStyle = u.acted ? '#d8dbc9' : (u.lv >= MAX_LV ? '#1f1400' : '#fde047');
       ctx.font = 'bold 8.5px sans-serif';
       ctx.fillText(lvText, R - 4, R - 3.5);
     }
@@ -2901,8 +2906,8 @@
     if (sup.count >= 1) {
       var sText = sup.isMax ? '連+2 MAX' : ('連+' + sup.count);
       var sW = sup.isMax ? 42 : 24;
-      ctx.fillStyle = isPlayer ? '#065f46' : '#78350f';
-      ctx.strokeStyle = isPlayer ? '#34d399' : '#fbbf24';
+      ctx.fillStyle = u.acted ? '#3f443c' : (isPlayer ? '#065f46' : '#78350f');
+      ctx.strokeStyle = u.acted ? '#9aa08e' : (isPlayer ? '#34d399' : '#fbbf24');
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       if (ctx.roundRect) {
@@ -2912,7 +2917,7 @@
       }
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = isPlayer ? '#d1fae5' : '#fef3c7';
+      ctx.fillStyle = u.acted ? '#e2e4d4' : (isPlayer ? '#d1fae5' : '#fef3c7');
       ctx.font = 'bold 8px sans-serif';
       ctx.fillText(sText, -R - 4 + sW / 2, R - 4.5);
     }
@@ -2954,11 +2959,11 @@
     }
 
     ctx.font = 'bold 10px sans-serif';
-    var plate = plateName(u);
+    var plate = plateName(u) + (u.acted ? '・済' : '');
     var nameW = ctx.measureText(plate).width + 8;
     ctx.fillStyle = 'rgba(9, 15, 28, 0.85)';
     ctx.fillRect(-nameW / 2, topY - 16, nameW, 13);
-    ctx.fillStyle = isLarge ? '#fde047' : (isPlayer ? '#fff4c2' : '#ffe0e0');
+    ctx.fillStyle = u.acted ? '#d9d6c6' : (isLarge ? '#fde047' : (isPlayer ? '#fff4c2' : '#ffe0e0'));
     ctx.fillText(plate, 0, topY - 9.5);
 
     if (showAdvTag) {
