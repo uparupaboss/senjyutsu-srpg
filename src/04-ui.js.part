@@ -1,0 +1,2892 @@
+  // [4] UI / SCREEN — 画面・入力・音声
+  // Future files: src/ui/render.js, input.js, overlays.js, audio.js, main.js.
+  // =====================================================================
+
+  // ==================== Asset loaders (data is in [1] ASSETS) ====================
+
+  function makeEnemySprite(img) {
+    var c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    var g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    var data = g.getImageData(0, 0, c.width, c.height);
+    var px = data.data;
+    for (var i = 0; i < px.length; i += 4) {
+      if (px[i + 3] === 0) continue;
+      var r = px[i], gr = px[i + 1], b = px[i + 2];
+      if (b > r + 12 && b >= gr) {
+        var nr = Math.min(255, b * 1.05);
+        var nb = r * 0.8;
+        r = nr; gr = gr * 0.45; b = nb;
+      }
+      px[i] = Math.min(255, r * 1.06);
+      px[i + 1] = gr * 0.9;
+      px[i + 2] = b * 0.86;
+    }
+    g.putImageData(data, 0, 0);
+    return c;
+  }
+
+  Object.keys(SPRITE_SRC).forEach(function (cls) {
+    var img = new Image();
+    img.onload = function () {
+      try {
+        // demon (大将) and dragon are already red: no blue->red recolor
+        spriteCache[cls] = { player: img, enemy: (cls === 'demon' || cls === 'dragon') ? img : makeEnemySprite(img) };
+      } catch (e) {
+        spriteCache[cls] = { player: img, enemy: img };
+      }
+      render();
+    };
+    img.onerror = function () { /* keep the kanji fallback */ };
+    img.src = SPRITE_SRC[cls];
+  });
+
+  function getUnitSprite(cls, isPlayer) {
+    var e = spriteCache[cls];
+    if (!e) return null;
+    return isPlayer ? e.player : e.enemy;
+  }
+
+  Object.keys(FIELD_BG_SRC).forEach(function (key) {
+    var img = new Image();
+    img.onload = function () {
+      fieldBgCache[key] = img;
+      render();
+    };
+    img.onerror = function () { /* keep the circle-rendering fallback */ };
+    img.src = FIELD_BG_SRC[key];
+  });
+
+  // The ready background image for the current chapter, or null when the
+  // chapter has none / it has not loaded / it failed to load.
+  function currentFieldBg() {
+    if (!CHAPTERS || !CHAPTERS[currentChapterIdx]) return null;
+    var key = CHAPTERS[currentChapterIdx].bg;
+    return (key && fieldBgCache[key]) || null;
+  }
+
+  var bgmEnabled = true;
+  try {
+    bgmEnabled = window.localStorage.getItem(BGM_STORAGE_KEY) !== 'off';
+  } catch (e) { /* storage unavailable: default ON for this session */ }
+  var bgmCtx = null;
+  var bgmMaster = null;
+  var bgmScene = 'title';      // scene the game currently wants
+  var bgmCurrent = null;       // { scene, source, gain, ended }
+  var bgmRequestId = 0;        // invalidates stale async loads
+  var bgmDataCache = {};       // scene -> Promise<ArrayBuffer>
+  var bgmBufferCache = {};     // scene -> Promise<AudioBuffer> (loop tracks)
+  var bgmFadeToken = 0;
+  var gameStarted = false;     // false while the title screen is up
+  var titleArmed = false;      // first title tap started the title music
+
+  function updateBgmButton() {
+    var label = bgmEnabled ? 'BGM ON' : 'BGM OFF';
+    ['btn-bgm', 'btn-bgm-title'].forEach(function (id) {
+      var btn = document.getElementById(id);
+      if (!btn) return;
+      btn.textContent = label;
+      btn.classList.toggle('off', !bgmEnabled);
+      btn.setAttribute('aria-pressed', bgmEnabled ? 'true' : 'false');
+      btn.dataset.scene = bgmScene;
+      btn.dataset.state = !bgmEnabled ? 'off'
+        : (bgmCurrent && bgmCurrent.scene === bgmScene && !bgmCurrent.ended ? 'playing' : 'standby');
+    });
+    var prompt = document.getElementById('title-prompt');
+    if (prompt) {
+      prompt.textContent = !bgmEnabled ? 'タップで開始'
+        : (titleArmed ? 'もう一度タップで開始' : 'タップするとタイトル曲が流れます');
+    }
+  }
+
+  function fetchBgmData(scene) {
+    if (!bgmDataCache[scene]) {
+      var p = fetch(BGM_TRACKS[scene].url).then(function (res) {
+        if (!res.ok) throw new Error('BGM fetch failed: ' + res.status);
+        return res.arrayBuffer();
+      });
+      p.catch(function () { delete bgmDataCache[scene]; });
+      bgmDataCache[scene] = p;
+    }
+    return bgmDataCache[scene];
+  }
+
+  // Trim the decoded MP3 to exactly the intended section length: browsers
+  // that keep the encoder delay/padding would otherwise insert a short
+  // silence at the loop seam. A 4ms fade at both ends removes any click
+  // from the waveform step where a section wraps back to its start.
+  function prepareBgmBuffer(scene, decoded) {
+    var track = BGM_TRACKS[scene];
+    var sampleRate = decoded.sampleRate;
+    var frames = Math.round(track.seconds * sampleRate);
+    var excess = decoded.duration - track.seconds;
+    var startFrame = 0;
+    if (excess > 0.01) {
+      startFrame = Math.round(Math.min(BGM_ENCODER_DELAY, excess) * sampleRate);
+    }
+    if (startFrame + frames > decoded.length) {
+      startFrame = Math.max(0, decoded.length - frames);
+    }
+    frames = Math.min(frames, decoded.length - startFrame);
+    var buffer = bgmCtx.createBuffer(decoded.numberOfChannels, frames, sampleRate);
+    var fade = Math.min(Math.round(0.004 * sampleRate), Math.floor(frames / 2));
+    for (var ch = 0; ch < decoded.numberOfChannels; ch++) {
+      var src = decoded.getChannelData(ch);
+      var dst = buffer.getChannelData(ch);
+      dst.set(src.subarray(startFrame, startFrame + frames));
+      for (var i = 0; i < fade; i++) {
+        dst[i] *= i / fade;
+        dst[frames - fade + i] *= 1 - (i + 1) / fade;
+      }
+    }
+    return buffer;
+  }
+
+  function loadBgmBuffer(scene) {
+    if (bgmBufferCache[scene]) return bgmBufferCache[scene];
+    var p = fetchBgmData(scene).then(function (data) {
+      return new Promise(function (resolve, reject) {
+        // Callback form for older Safari; slice because decode detaches.
+        bgmCtx.decodeAudioData(data.slice(0), resolve, reject);
+      });
+    }).then(function (decoded) {
+      return prepareBgmBuffer(scene, decoded);
+    });
+    // One-shot tracks are not kept decoded; loop tracks stay ready so turn
+    // changes crossfade without a decode delay.
+    if (BGM_TRACKS[scene].loop) {
+      bgmBufferCache[scene] = p;
+      p.catch(function () { delete bgmBufferCache[scene]; });
+    }
+    return p;
+  }
+
+  function fadeCurve(fadeIn) {
+    var points = 33;
+    var curve = new Float32Array(points);
+    for (var i = 0; i < points; i++) {
+      var t = i / (points - 1);
+      curve[i] = fadeIn ? Math.sin(t * Math.PI / 2) : Math.cos(t * Math.PI / 2);
+    }
+    return curve;
+  }
+
+  function startBgmScene(scene, buffer) {
+    var now = bgmCtx.currentTime;
+    var old = bgmCurrent;
+    var fadeSeconds = old && !old.ended ? BGM_CROSSFADE_SECONDS : 0.6;
+
+    var gain = bgmCtx.createGain();
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.setValueCurveAtTime(fadeCurve(true), now, fadeSeconds);
+    gain.connect(bgmMaster);
+
+    var source = bgmCtx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = BGM_TRACKS[scene].loop;
+    if (source.loop) {
+      source.loopStart = 0;
+      source.loopEnd = buffer.duration;
+    }
+    source.connect(gain);
+    var entry = { scene: scene, source: source, gain: gain, ended: false };
+    source.onended = function () {
+      entry.ended = true;
+      try { source.disconnect(); gain.disconnect(); } catch (e) {}
+      if (bgmCurrent === entry) updateBgmButton();
+    };
+    source.start();
+    bgmCurrent = entry;
+
+    if (old && !old.ended) {
+      var oldGain = old.gain.gain;
+      oldGain.cancelScheduledValues(now);
+      oldGain.setValueAtTime(oldGain.value, now);
+      // Approximate the remaining fade-out from the current level.
+      oldGain.linearRampToValueAtTime(0, now + fadeSeconds);
+      try { old.source.stop(now + fadeSeconds + 0.05); } catch (e) {}
+    }
+    updateBgmButton();
+  }
+
+  // Ask for a scene. No-op when it is already playing (or, for the ending,
+  // already played), so same-scene transitions never restart the music.
+  function setBgmScene(scene) {
+    if (!BGM_TRACKS[scene]) return;
+    var changed = scene !== bgmScene;
+    bgmScene = scene;
+    if (bgmCurrent && bgmCurrent.scene === scene && (!bgmCurrent.ended || !BGM_TRACKS[scene].loop)) {
+      updateBgmButton();
+      return;
+    }
+    if (!changed && bgmCurrent && bgmCurrent.scene === scene) return;
+    var requestId = ++bgmRequestId;
+    updateBgmButton();
+    if (!bgmEnabled || !bgmCtx) return; // starts on toggle-on / first tap
+    loadBgmBuffer(scene).then(function (buffer) {
+      if (requestId !== bgmRequestId || !bgmEnabled || bgmScene !== scene) return;
+      if (bgmCurrent && bgmCurrent.scene === scene && !bgmCurrent.ended) return;
+      startBgmScene(scene, buffer);
+    }).catch(function () { /* retry on the next scene request or tap */ });
+  }
+
+  function rampBgmMaster(target, seconds) {
+    if (!bgmCtx || !bgmMaster) return;
+    var now = bgmCtx.currentTime;
+    var param = bgmMaster.gain;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(param.value, now);
+    param.linearRampToValueAtTime(target, now + seconds);
+  }
+
+  // Create/resume the context inside a user gesture and make sure the
+  // current scene is sounding.
+  function ensureBgmStarted() {
+    if (!bgmEnabled) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!bgmCtx) {
+      bgmCtx = new AC();
+      bgmMaster = bgmCtx.createGain();
+      bgmMaster.gain.value = 0;
+      bgmMaster.connect(bgmCtx.destination);
+    }
+    if (bgmCtx.state === 'suspended' || bgmCtx.state === 'interrupted') {
+      bgmCtx.resume();
+    }
+    rampBgmMaster(BGM_VOLUME, 0.3);
+    if (!bgmCurrent || bgmCurrent.scene !== bgmScene || (bgmCurrent.ended && BGM_TRACKS[bgmScene].loop)) {
+      var scene = bgmScene;
+      bgmScene = null; // force setBgmScene past its same-scene check
+      setBgmScene(scene);
+    }
+  }
+
+  function setBgmEnabled(on) {
+    bgmEnabled = on;
+    try {
+      window.localStorage.setItem(BGM_STORAGE_KEY, on ? 'on' : 'off');
+    } catch (e) { /* setting still applies for this session */ }
+    bgmFadeToken++;
+    if (on) {
+      if (!gameStarted) titleArmed = true;
+      ensureBgmStarted();
+    } else if (bgmCtx) {
+      rampBgmMaster(0, 0.18);
+      var token = bgmFadeToken;
+      setTimeout(function () {
+        // Suspend (not stop) so turning it back on resumes mid-track,
+        // unless the scene changed meanwhile; then ensureBgmStarted
+        // crossfades from the old scene to the new one.
+        if (!bgmEnabled && token === bgmFadeToken && bgmCtx) bgmCtx.suspend();
+      }, 220);
+    }
+    updateBgmButton();
+  }
+
+  function isFinalChapter() {
+    return currentChapterIdx === CHAPTERS.length - 1;
+  }
+
+  // Battle scene for the current chapter/phase.
+  function syncBattleBgm() {
+    if (!gameStarted) return;
+    if (isFinalChapter()) setBgmScene('boss');
+    else setBgmScene(phase === 'enemy' ? 'enemy' : 'field');
+  }
+
+  function startGame(withIntro) {
+    if (gameStarted) return;
+    gameStarted = true;
+    document.getElementById('title-overlay').classList.remove('show');
+    // The title track is never needed again; release its decoded buffer.
+    delete bgmBufferCache.title;
+    if (bgmEnabled) {
+      ['enemy', 'boss', 'ending', 'defeat'].forEach(function (scene) {
+        fetchBgmData(scene).catch(function () {});
+      });
+    }
+    syncBattleBgm();
+    if (withIntro && resumeLoaded && battleActive) {
+      resumeLoaded = false;
+      updateAllMaps();
+      updateHeader();
+      updateInfoBar('<div class="hint">中断した戦闘を再開しました（T' + turn + '）</div>');
+      render();
+      checkAutoEnemyTurn();
+    } else if (withIntro) { showChapterIntro(); openSortie(); }
+  }
+
+  function initBgm() {
+    updateBgmButton();
+    if (bgmEnabled) {
+      // Preload the compressed data for the first scenes; decoding waits
+      // for a tap (AudioContext) and each scene's first use.
+      fetchBgmData('title').catch(function () {});
+      fetchBgmData('field').catch(function () {});
+    }
+    ['btn-bgm', 'btn-bgm-title'].forEach(function (id) {
+      document.getElementById(id).addEventListener('click', function () {
+        setBgmEnabled(!bgmEnabled);
+      });
+    });
+    document.getElementById('title-overlay').addEventListener('click', function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+      if (btn && btn.id === 'btn-bgm-title') return; // toggle handles itself
+      if (btn && btn.id === 'btn-title-chapters') {
+        // Title music keeps playing behind the chapter list; picking a
+        // chapter starts the game and crossfades to the battle scene.
+        ensureBgmStarted();
+        if (bgmEnabled) titleArmed = true;
+        updateBgmButton();
+        openChapterSelect();
+        return;
+      }
+      // First tap: title music starts (autoplay policy). Second tap: play.
+      // With BGM off there is nothing to wait for, so start immediately.
+      if (bgmEnabled && !titleArmed) {
+        ensureBgmStarted();
+        titleArmed = true;
+        updateBgmButton();
+        return;
+      }
+      ensureBgmStarted();
+      startGame(true);
+    });
+    function firstGesture(e) {
+      // The toggle buttons handle themselves; don't start-then-stop.
+      if (e.target && e.target.closest && e.target.closest('#btn-bgm, #btn-bgm-title')) return;
+      ensureBgmStarted();
+    }
+    document.addEventListener('pointerdown', firstGesture, true);
+    document.addEventListener('keydown', firstGesture, true);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && bgmEnabled && bgmCtx &&
+          (bgmCtx.state === 'suspended' || bgmCtx.state === 'interrupted')) {
+        bgmCtx.resume();
+      }
+    });
+  }
+
+  var canvas = null;
+  var ctx = null;
+
+  // ==================== Pure Event-Driven Rendering ====================
+  function drawTerrain() {
+    var bgImg = currentFieldBg();
+    if (bgImg) {
+      ctx.drawImage(bgImg, 0, 0, FW, FH);
+      return;
+    }
+    ctx.fillStyle = TERRAIN_META.plain.color;
+    ctx.fillRect(0, 0, FW, FH);
+
+    // Deterministic grass speckles (same pattern every frame, no flicker)
+    ctx.save();
+    for (var gy = 14; gy < FH; gy += 26) {
+      for (var gx = 12; gx < FW; gx += 30) {
+        var h = ((gx * 73856093) ^ (gy * 19349663)) >>> 0;
+        var px = gx + (h % 17) - 8;
+        var py = gy + ((h >> 5) % 15) - 7;
+        ctx.strokeStyle = (h & 1) ? 'rgba(190, 206, 128, 0.5)' : 'rgba(105, 138, 76, 0.45)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px - 2.5, py - 5);
+        ctx.moveTo(px + 3, py);
+        ctx.lineTo(px + 4.5, py - 4.5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    for (var i = 0; i < terrains.length; i++) {
+      var t = terrains[i];
+      var meta = TERRAIN_META[t.type];
+      // Center for decorations/label (rect x/y is the top-left corner)
+      var cx = t.rect ? t.x + t.w / 2 : t.x;
+      var cy = t.rect ? t.y + t.h / 2 : t.y;
+      ctx.save();
+      ctx.beginPath();
+      if (t.rect) {
+        ctx.rect(t.x, t.y, t.w, t.h);
+      } else if (t.rx && t.ry) {
+        ctx.ellipse(t.x, t.y, t.rx, t.ry, 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+      }
+      ctx.fillStyle = t.bridge ? '#c2b28f' : meta.color;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(84, 72, 44, 0.38)';
+      ctx.stroke();
+
+      if (t.bridge) {
+        // Stone bridge deck: slab joints across, parapets along both edges
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(t.x, t.y, t.w, t.h);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(110, 96, 66, 0.55)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (var by = t.y + 12; by < t.y + t.h; by += 12) {
+          ctx.moveTo(t.x, by);
+          ctx.lineTo(t.x + t.w, by);
+        }
+        ctx.stroke();
+        ctx.strokeStyle = '#7a6a4a';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(t.x + 3, t.y);
+        ctx.lineTo(t.x + 3, t.y + t.h);
+        ctx.moveTo(t.x + t.w - 3, t.y);
+        ctx.lineTo(t.x + t.w - 3, t.y + t.h);
+        ctx.stroke();
+        ctx.restore();
+      } else if (t.rect && t.type === 'water') {
+        // Wave marks spread over the whole river band
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(t.x, t.y, t.w, t.h);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(190, 230, 250, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (var wy = t.y + 16; wy < t.y + t.h; wy += 24) {
+          for (var wx = t.x + 22 + ((wy / 24) % 2) * 26; wx < t.x + t.w; wx += 52) {
+            ctx.arc(wx, wy, 9, Math.PI * 0.15, Math.PI * 0.85);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (t.type === 'forest') {
+        ctx.fillStyle = '#2e4a2e';
+        ctx.beginPath();
+        ctx.arc(cx - 16, cy - 14, 15, 0, Math.PI * 2);
+        ctx.arc(cx + 15, cy + 10, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(145, 173, 121, 0.55)';
+        ctx.beginPath();
+        ctx.arc(cx - 20, cy - 19, 7, 0, Math.PI * 2);
+        ctx.arc(cx + 11, cy + 5, 6, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (t.type === 'bush') {
+        ctx.fillStyle = 'rgba(145, 173, 121, 0.6)';
+        ctx.beginPath();
+        ctx.arc(cx - 13, cy - 8, 9, 0, Math.PI * 2);
+        ctx.arc(cx + 12, cy + 7, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (t.type === 'water' && !t.rect) {
+        ctx.strokeStyle = 'rgba(190, 230, 250, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx - 14, cy - 6, 9, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.arc(cx + 13, cy + 8, 8, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.stroke();
+      } else if (t.type === 'fort') {
+        var fortR = t.rect ? Math.min(t.w, t.h) / 2 : t.r;
+        ctx.fillStyle = '#b4a670';
+        ctx.beginPath();
+        ctx.arc(cx, cy, fortR - 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#6f6f54';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, fortR - 8, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (t.type === 'rock') {
+        ctx.fillStyle = '#a49d8d';
+        ctx.beginPath();
+        ctx.arc(cx - 5, cy - 5, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(230, 226, 214, 0.7)';
+        ctx.beginPath();
+        ctx.arc(cx - 8, cy - 8, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Dark label on pale ground, light label on dark ground/water
+      var pale = (t.type === 'plain' || t.type === 'fort' || t.type === 'rock');
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = pale ? 'rgba(250, 248, 230, 0.55)' : 'rgba(24, 34, 22, 0.45)';
+      var lbl = t.bridge ? '橋' : meta.label;
+      ctx.strokeText(lbl, cx, cy);
+      ctx.fillStyle = pale ? 'rgba(70, 60, 36, 0.9)' : 'rgba(255,255,255,0.92)';
+      ctx.fillText(lbl, cx, cy);
+      ctx.restore();
+    }
+  }
+
+  function drawBase(b, team) {
+    if (!b) return;
+    var isPlayer = team === 'player';
+    var isPulsing = healingBaseTeam === team;
+    var hasBg = !!currentFieldBg();
+
+    ctx.save();
+    ctx.translate(b.x, b.y);
+
+    // Healing feedback ring shows in both modes; the static base circles
+    // are skipped when a battlefield picture already paints the camp.
+    if (isPulsing) {
+      ctx.beginPath();
+      ctx.arc(0, 0, BASE_HEAL_RADIUS + 6, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(74, 222, 128, 0.9)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+
+    if (!hasBg) {
+      ctx.beginPath();
+      ctx.arc(0, 0, BASE_HEAL_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = isPlayer ? 'rgba(56, 189, 248, 0.18)' : 'rgba(249, 115, 22, 0.18)';
+      ctx.fill();
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isPlayer ? '#38bdf8' : '#fb923c';
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.arc(0, 0, 17, 0, Math.PI * 2);
+      ctx.fillStyle = isPlayer ? '#1d4e9e' : '#9a3412';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#fde047';
+      ctx.stroke();
+
+      ctx.fillStyle = '#4ade80';
+      ctx.fillRect(-3, -9, 6, 18);
+      ctx.fillRect(-9, -3, 18, 6);
+    }
+
+    var lbl = (isPlayer ? '味方拠点' : '敵拠点') + ' 物資' + baseStock[team];
+    ctx.textAlign = 'center';
+    if (hasBg) {
+      // Pill just outside the painted camp, toward the nearest field edge
+      // (enemy camp is at the top, player camp at the bottom), so the label
+      // stays readable over the art and clear of the units around the camp.
+      ctx.font = 'bold 10px sans-serif';
+      var lblW = ctx.measureText(lbl).width + 14;
+      var lblY = isPlayer
+        ? Math.min(FH - 11, b.y + 37) - b.y
+        : Math.max(11, b.y - 44) - b.y;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(-lblW / 2, lblY - 8, lblW, 16, 8);
+      } else {
+        ctx.rect(-lblW / 2, lblY - 8, lblW, 16);
+      }
+      ctx.fillStyle = 'rgba(9, 15, 28, 0.80)';
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = isPlayer ? '#38bdf8' : '#fb923c';
+      ctx.stroke();
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(lbl, 0, lblY + 0.5);
+    } else {
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#090f1c';
+      ctx.lineWidth = 3;
+      ctx.strokeText(lbl, 0, 26);
+      ctx.fillText(lbl, 0, 26);
+    }
+
+    ctx.restore();
+  }
+
+  function drawSupportLinks() {
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.hp <= 0) continue;
+      var sup = supportMap[u.id];
+      if (!sup || !sup.links.length) continue;
+
+      var isPlayer = u.team === 'player';
+      var isSel = selected && selected.id === u.id;
+      ctx.strokeStyle = isPlayer
+        ? (isSel ? 'rgba(52, 211, 153, 0.92)' : 'rgba(56, 189, 248, 0.42)')
+        : (isSel ? 'rgba(251, 191, 36, 0.90)' : 'rgba(251, 191, 36, 0.32)');
+      ctx.lineWidth = isSel ? 2.4 : 1.6;
+
+      for (var j = 0; j < sup.links.length; j++) {
+        var ally = sup.links[j];
+        ctx.beginPath();
+        ctx.moveTo(ally.x, ally.y);
+        ctx.lineTo(u.x, u.y);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawMovePolygon(cache, isPlayer) {
+    if (!cache || !cache.pts.length) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(cache.pts[0].x, cache.pts[0].y);
+    for (var i = 1; i < cache.pts.length; i++) {
+      ctx.lineTo(cache.pts[i].x, cache.pts[i].y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = isPlayer ? 'rgba(103, 197, 235, 0.34)' : 'rgba(249, 115, 22, 0.20)';
+    ctx.fill();
+    // Soft outer glow, then the dashed edge (concept-art water-blue range)
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = isPlayer ? 'rgba(125, 211, 252, 0.35)' : 'rgba(251, 146, 60, 0.30)';
+    ctx.stroke();
+    ctx.setLineDash([8, 5]);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = isPlayer ? '#38bdf8' : '#fb923c';
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(cache.ox, cache.oy, 5, 0, Math.PI * 2);
+    ctx.fillStyle = isPlayer ? '#e0f2fe' : '#ffedd5';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAttackCircle(u) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.atkR, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.10)';
+    ctx.fill();
+    ctx.setLineDash([7, 4]);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = '#f43f3f';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawFocusLines() {
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = 'rgba(255, 218, 68, 0.88)';
+    ctx.lineWidth = 2.5;
+    for (var i = 0; i < units.length; i++) {
+      var en = units[i];
+      if (en.team !== 'enemy' || en.hp <= 0) continue;
+      var parts = focusMap[en.id];
+      if (!parts || parts.length < 2) continue;
+      for (var j = 0; j < parts.length; j++) {
+        ctx.beginPath();
+        ctx.moveTo(parts[j].x, parts[j].y);
+        ctx.lineTo(en.x, en.y);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = 'rgba(255, 72, 72, 0.94)';
+    ctx.lineWidth = 2.8;
+    for (var p = 0; p < units.length; p++) {
+      var pl = units[p];
+      if (pl.team !== 'player' || pl.hp <= 0) continue;
+      var eParts = enemyFocusMap[pl.id];
+      if (!eParts || eParts.length < 2) continue;
+      for (var k = 0; k < eParts.length; k++) {
+        ctx.beginPath();
+        ctx.moveTo(eParts[k].x, eParts[k].y);
+        ctx.lineTo(pl.x, pl.y);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawUnit(u) {
+    var isPlayer = u.team === 'player';
+    var R = u.radius;
+    var isLarge = u.cost >= 2;
+    var sup = getSupportInfo(u);
+    var isIsolatedWarn = isPlayer && sup.rawCount === 0 && isThreatenedByEnemy(u);
+    var pFocusCount = (!isPlayer && focusMap[u.id]) ? focusMap[u.id].length : 0;
+    var isPlayerFocus = pFocusCount >= 2;
+    var eFocusCount = (isPlayer && enemyFocusMap[u.id]) ? enemyFocusMap[u.id].length : 0;
+    var isEnemyFocus = eFocusCount >= 2;
+    var isBumped = !!collidedUnitIds[u.id];
+    var fxSt = fxUnitState(u);
+    var isFlashing = !!hitFlashIds[u.id] || !!(fxSt && fxSt.flash);
+    var unitAlpha = fxSt ? fxSt.alpha : 1;
+    var showAdvTag = selected && selected.team === 'player' && !selected.acted && !isPlayer && isEffective(selected, u);
+    // Acted = action finished this turn, whichever path ended it (attack,
+    // wait after moving with no target in range, focus participant, enemy
+    // move/retreat). Both teams dim by the same standard in any phase;
+    // moved-but-not-acted units stay bright with only the dashed ring.
+    // The attacker stays bright while its attack effect plays, then dims.
+    var isActedDim = !!u.acted && !(fxSt && fxSt.acting);
+
+    // Sprite geometry: feet stand on the foot ring (y = R + 2), body rises
+    // above the unit center. Normal units ~64px tall (promoted armor grows
+    // with its radius), large units (giant/general/dragon) ~84px. topY is the top
+    // the body, used to stack the name plate and warning tags above it.
+    var spr = getUnitSprite(u.cls, isPlayer);
+    var sprH = isLarge ? 84 : Math.round(64 * R / 21);
+    var sprW = spr ? sprH * spr.width / spr.height : 0;
+    var footY = R + 2;
+    var topY = spr ? footY - sprH : -R;
+
+    ctx.save();
+    ctx.translate(u.x + (fxSt ? fxSt.dx : 0), u.y + (fxSt ? fxSt.dy : 0));
+    ctx.globalAlpha = unitAlpha;
+
+    // Status rings lie on the ground around the feet when a sprite is shown;
+    // the kanji fallback keeps the original circles around the disc.
+    function ring(rad, style, width, dash) {
+      ctx.beginPath();
+      if (spr) {
+        var rx = rad + Math.max(0, sprW * 0.42 - R);
+        ctx.ellipse(0, R - 1, rx, Math.max(7, rx * 0.27), 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(0, 0, rad, 0, Math.PI * 2);
+      }
+      ctx.strokeStyle = style;
+      ctx.lineWidth = width;
+      if (dash) ctx.setLineDash(dash);
+      ctx.stroke();
+      if (dash) ctx.setLineDash([]);
+    }
+
+    if (u.cls === 'dragon') {
+      ctx.beginPath();
+      ctx.ellipse(0, R + 6, R * 0.78, 7, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,0,0,0.34)';
+      ctx.fill();
+    }
+
+    if (spr) {
+      // Ground shadow under the feet
+      ctx.beginPath();
+      ctx.ellipse(0, R + 1, sprW * 0.36, 6, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.fill();
+    }
+
+    // Foot ring: water-blue for allies, orange for enemies (concept art)
+    ctx.beginPath();
+    ctx.ellipse(0, R - 1, spr ? sprW * 0.34 : R * 0.84, 6, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = u.acted
+      ? 'rgba(105, 110, 98, 0.85)'
+      : (isPlayer ? 'rgba(56, 189, 248, 0.9)' : 'rgba(251, 146, 60, 0.95)');
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    if (isBumped && isDragging) {
+      ring(R + 5, 'rgba(255, 255, 255, 0.92)', 3.5);
+    }
+
+    if (isPlayerFocus) {
+      ring(R + 6, '#ffe033', 4);
+      ring(R + 12, 'rgba(255, 215, 0, 0.92)', 2.4, [6, 3]);
+    } else if (isEnemyFocus) {
+      ring(R + 6, '#ff4747', 4);
+      ring(R + 12, '#ff922b', 2.6, [6, 3]);
+    } else if (targetsInRange.indexOf(u) !== -1) {
+      var isLocked = lockedTarget && lockedTarget.id === u.id;
+      ring(R + (isLocked ? 8 : 6), isLocked ? '#ffe033' : '#ff9933', isLocked ? 4 : 3);
+    }
+
+    if (selected && selected.id === u.id) {
+      ring(R + 5, u.acted ? 'rgba(168, 162, 130, 0.8)' : '#ffe066', 3.5);
+    } else if (isPlayer && u.moved && !u.acted) {
+      // Movement locked but action not finished: full-brightness sprite with
+      // a dashed ring, distinct from both unacted and acted (dimmed) units.
+      ring(R + 4, 'rgba(56, 189, 248, 0.95)', 3.2, [5, 4]);
+    }
+
+    if (u.promoted && isPlayer) {
+      ring(R + 6.5, u.acted ? 'rgba(150, 140, 95, 0.55)' : 'rgba(250, 204, 21, 0.85)', 3);
+      ring(R + 10.5, u.acted ? 'rgba(150, 140, 95, 0.3)' : 'rgba(254, 240, 138, 0.42)', 2);
+    }
+
+    if (spr) {
+      // Body sprite. Acted units fade and grey out; a hit flashes white.
+      // (ctx.filter is ignored on older Safari, so alpha carries the acted
+      // state on its own there.)
+      if (isFlashing) {
+        ctx.filter = 'brightness(2.4) saturate(0.15)';
+      } else if (isActedDim) {
+        ctx.globalAlpha = 0.42 * unitAlpha;
+        ctx.filter = 'grayscale(1) brightness(0.55) contrast(0.92)';
+      }
+      ctx.drawImage(spr, -sprW / 2, footY - sprH, sprW, sprH);
+      ctx.filter = 'none';
+      ctx.globalAlpha = unitAlpha;
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, R, 0, Math.PI * 2);
+      if (isFlashing) {
+        ctx.fillStyle = '#ffffff';
+      } else if (isActedDim) {
+        ctx.fillStyle = '#4c5148';
+      } else {
+        // Hand-painted feel: light from the upper left, blue allies / red-orange foes
+        var grad = ctx.createRadialGradient(-R * 0.35, -R * 0.4, R * 0.2, 0, 0, R * 1.15);
+        if (isPlayer) {
+          grad.addColorStop(0, u.promoted ? '#4f83cc' : '#5b9bd5');
+          grad.addColorStop(1, u.promoted ? '#1d4e9e' : (isLarge ? '#2456a6' : '#2f6fb8'));
+        } else if (u.cls === 'demon') {
+          grad.addColorStop(0, '#b91c3f');
+          grad.addColorStop(1, '#6d1226');
+        } else {
+          grad.addColorStop(0, '#e4572e');
+          grad.addColorStop(1, isLarge ? '#991b1b' : '#c22e1f');
+        }
+        ctx.fillStyle = grad;
+      }
+      ctx.fill();
+      ctx.lineWidth = (isLarge || u.promoted) ? 3.2 : 2.2;
+      ctx.strokeStyle = isActedDim ? '#8a8f82' : ((isLarge || u.promoted) ? '#facc15' : (isPlayer ? '#eaf6ff' : '#ffedd5'));
+      ctx.stroke();
+
+      ctx.fillStyle = isFlashing ? '#111' : (isActedDim ? '#c4c8bc' : '#ffffff');
+      ctx.font = 'bold ' + (isLarge ? 25 : 18) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(u.icon, 0, 1);
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Compact LvN badge on player units (bottom-right)
+    if (isPlayer) {
+      var lvText = 'L' + u.lv;
+      ctx.fillStyle = u.acted ? '#3a3f3a' : (u.lv >= MAX_LV ? '#facc15' : '#111a2e');
+      ctx.strokeStyle = u.acted ? '#9aa08e' : (u.lv >= MAX_LV ? '#4a2e00' : '#f7e39c');
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(R - 4, R - 4, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = u.acted ? '#d8dbc9' : (u.lv >= MAX_LV ? '#1f1400' : '#fde047');
+      ctx.font = 'bold 8.5px sans-serif';
+      ctx.fillText(lvText, R - 4, R - 3.5);
+    }
+
+    // Subtle dim dot when unit's base heal is spent (残0)
+    if (u.baseHealLeft <= 0) {
+      ctx.beginPath();
+      if (spr) ctx.arc(-sprW / 2 + 4, topY + 6, 4.5, 0, Math.PI * 2);
+      else ctx.arc(-R + 5, -R + 5, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#475569';
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.stroke();
+    }
+
+    // Crisp compact Support Badge (`連+1` or `連+2 MAX`) on bottom-left rim
+    if (sup.count >= 1) {
+      var sText = sup.isMax ? '連+2 MAX' : ('連+' + sup.count);
+      var sW = sup.isMax ? 42 : 24;
+      ctx.fillStyle = u.acted ? '#3f443c' : (isPlayer ? '#065f46' : '#78350f');
+      ctx.strokeStyle = u.acted ? '#9aa08e' : (isPlayer ? '#34d399' : '#fbbf24');
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(-R - 4, R - 11, sW, 13, 4);
+      } else {
+        ctx.rect(-R - 4, R - 11, sW, 13);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = u.acted ? '#e2e4d4' : (isPlayer ? '#d1fae5' : '#fef3c7');
+      ctx.font = 'bold 8px sans-serif';
+      ctx.fillText(sText, -R - 4 + sW / 2, R - 4.5);
+    }
+
+    // Crisp orange `孤立!` warning badge on threatened isolated player units
+    if (isIsolatedWarn) {
+      ctx.fillStyle = '#c2410c';
+      ctx.strokeStyle = '#ffedd5';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(-19, topY - 31, 38, 14, 4);
+      } else {
+        ctx.rect(-19, topY - 31, 38, 14);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff7ed';
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.fillText('孤立!', 0, topY - 24);
+    }
+
+    // Small '撤退!' indicator on retreating enemies (only when baseHealLeft > 0)
+    if (!isPlayer && u.retreating) {
+      ctx.fillStyle = '#ea580c';
+      ctx.strokeStyle = '#ffedd5';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(-20, topY - 31, 40, 14, 4);
+      } else {
+        ctx.rect(-20, topY - 31, 40, 14);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff7ed';
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.fillText('撤退!', 0, topY - 24);
+    }
+
+    ctx.font = 'bold 10px sans-serif';
+    var plate = plateName(u) + ((u.acted && !(fxSt && fxSt.acting)) ? '・済' : '');
+    var nameW = ctx.measureText(plate).width + 8;
+    ctx.fillStyle = 'rgba(9, 15, 28, 0.85)';
+    ctx.fillRect(-nameW / 2, topY - 16, nameW, 13);
+    ctx.fillStyle = u.acted ? '#d9d6c6' : (isLarge ? '#fde047' : (isPlayer ? '#fff4c2' : '#ffe0e0'));
+    ctx.fillText(plate, 0, topY - 9.5);
+
+    if (showAdvTag) {
+      var tagY = (!isPlayer && u.retreating) ? (topY - 47) : (topY - 32);
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#4a2e00';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(-19, tagY, 38, 14, 4);
+      } else {
+        ctx.rect(-19, tagY, 38, 14);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#1f1400';
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.fillText('特効!', 0, tagY + 7);
+    }
+
+    if (isPlayerFocus) {
+      var pfX = spr ? sprW / 2 + 3 : R + 4;
+      var pfY = spr ? topY + 11 : -R + 3;
+      ctx.beginPath();
+      ctx.arc(pfX, pfY, 11, 0, Math.PI * 2);
+      ctx.fillStyle = '#facc15';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#4a2e00';
+      ctx.stroke();
+      ctx.fillStyle = '#1f1400';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText('×' + pFocusCount, pfX, pfY + 1);
+    }
+
+    if (isEnemyFocus) {
+      var bw2 = 34;
+      var efX = spr ? sprW / 2 + 3 : R - 10;
+      var efY = spr ? topY + 11 : -R - 6;
+      ctx.fillStyle = '#dc2626';
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(efX - bw2 / 2, efY - 8, bw2, 16, 5);
+      } else {
+        ctx.rect(efX - bw2 / 2, efY - 8, bw2, 16);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff5cc';
+      ctx.font = 'bold 9.5px sans-serif';
+      ctx.fillText('敵×' + eFocusCount, efX, efY);
+    }
+
+    var bw = spr ? (isLarge ? 56 : 44) : (isLarge ? 52 : 36);
+    var pct = Math.max(0, u.hp / u.maxHp);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(-bw / 2, R + 3, bw, 5.5);
+    ctx.fillStyle = isPlayer ? (pct > 0.45 ? '#58cc6a' : '#facc15') : (pct > 0.4 ? '#f87171' : '#fb923c');
+    ctx.fillRect(-bw / 2 + 1, R + 4, (bw - 2) * pct, 3.5);
+
+    ctx.restore();
+  }
+
+  // Range guides added for clarity (stage 2). Colours deliberately avoid
+  // the existing move (sky blue) / attack & threat (red) / focus (yellow):
+  //   ZOC stop range = violet dashed circle around each enemy
+  //   guard (かばう) range = emerald circle around ルグナー
+  // A dark halo under each ring keeps it readable over the field art and
+  // over the translucent move/attack/threat fills.
+  function drawRangeLabel(x, y, text, color) {
+    ctx.save();
+    ctx.font = 'bold 10px sans-serif';
+    var w = ctx.measureText(text).width + 12;
+    var lx = Math.max(w / 2 + 2, Math.min(FW - w / 2 - 2, x));
+    var ly = Math.max(10, Math.min(FH - 10, y));
+    ctx.fillStyle = 'rgba(9, 15, 28, 0.84)';
+    ctx.fillRect(lx - w / 2, ly - 8, w, 16);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - w / 2, ly - 8, w, 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, lx, ly + 0.5);
+    ctx.restore();
+  }
+
+  // ZOC: shown only while a player unit that can still move is selected or
+  // being dragged, so it never clutters the field at other times. The
+  // circle radius is the exact centre-distance threshold entersZoc uses
+  // for this unit (unit.radius + enemy.radius + ZOC_MARGIN), so it grows
+  // for large units. A dragon exerts ZOC like any enemy (player units
+  // stop at its circle); only a moving dragon ignores ZOC, and no player
+  // unit is a dragon, so the guide is simply skipped for one.
+  function drawZocRanges() {
+    if (phase !== 'player' || !selected || selected.team !== 'player' ||
+        selected.hp <= 0 || selected.acted || selected.moved ||
+        selected.cls === 'dragon') return;
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var e = units[i];
+      if (e.team !== 'enemy' || e.hp <= 0) continue;
+      var r = selected.radius + e.radius + ZOC_MARGIN;
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(167, 139, 250, 0.08)';
+      ctx.fill();
+      ctx.setLineDash([7, 5]);
+      ctx.lineWidth = 4.2;
+      ctx.strokeStyle = 'rgba(24, 12, 48, 0.55)';
+      ctx.stroke();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = 'rgba(196, 181, 253, 0.95)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+    // One legend instead of a label per enemy (those would cover name plates).
+    drawRangeLabel(56, 14, '紫＝移動停止範囲', '#c4b5fd');
+  }
+
+  // Guard range (radius GUARD_RADIUS): faint while かばう is active, clear
+  // while ルグナー is selected before using it (so positioning can be
+  // judged while dragging), strongest when both. No preview once the
+  // skill is spent or the unit has acted.
+  function drawGuardRanges() {
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.hp <= 0 || u.cls !== 'armor' || u.team !== 'player') continue;
+      var isSel = !!(selected && selected.id === u.id);
+      var preview = isSel && !u.acted && !u.skillUsed;
+      if (!u.guarding && !preview) continue;
+      var strong = preview || (isSel && u.guarding);
+      ctx.beginPath();
+      ctx.arc(u.x, u.y, GUARD_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = strong ? 'rgba(52, 211, 153, 0.12)' : 'rgba(52, 211, 153, 0.06)';
+      ctx.fill();
+      ctx.setLineDash([10, 6]);
+      ctx.lineWidth = strong ? 5 : 4;
+      ctx.strokeStyle = 'rgba(4, 32, 22, 0.55)';
+      ctx.stroke();
+      ctx.lineWidth = strong ? 2.8 : 1.8;
+      ctx.strokeStyle = strong ? 'rgba(110, 231, 183, 0.98)' : 'rgba(110, 231, 183, 0.5)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawRangeLabel(u.x, u.y - GUARD_RADIUS, 'かばう範囲', '#6ee7b7');
+    }
+    ctx.restore();
+  }
+
+  // Placement phase: dashed ring on every ally slot, solid gold on the
+  // ally picked first, so the swap target is obvious on a phone.
+  function drawPlacementGuides() {
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.team !== 'player' || u.hp <= 0) continue;
+      var sel = !!(placeSel && placeSel.id === u.id);
+      ctx.beginPath();
+      ctx.arc(u.x, u.y, u.radius + 9, 0, Math.PI * 2);
+      ctx.setLineDash(sel ? [] : [6, 5]);
+      ctx.lineWidth = sel ? 3.4 : 2;
+      ctx.strokeStyle = sel ? '#ffe033' : 'rgba(255, 232, 163, 0.75)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (sel) drawRangeLabel(u.x, u.y - u.radius - 24, '入れ替え先をタップ', '#ffe033');
+    }
+    ctx.restore();
+  }
+
+  // Threat area: everywhere a tapped enemy can reach and attack next turn
+  var threatIds = {};
+  var threatLayer = null;
+
+  function drawThreats() {
+    var list = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+    if (!list.length) return;
+    if (!threatLayer) { threatLayer = document.createElement('canvas'); threatLayer.width = FW; threatLayer.height = FH; }
+    var g = threatLayer.getContext('2d');
+    g.clearRect(0, 0, FW, FH);
+    g.fillStyle = '#ef2b2b';
+    var caches = list.map(function (en) {
+      var cache = computeRayCache(en, en.x, en.y);
+      // paint the attack circle from sample points covering the whole move area
+      cache.pts.forEach(function (pt) {
+        [0, 0.25, 0.5, 0.75, 1].forEach(function (k) {
+          g.beginPath();
+          g.arc(en.x + (pt.x - en.x) * k, en.y + (pt.y - en.y) * k, en.atkR, 0, Math.PI * 2);
+          g.fill();
+        });
+      });
+      return cache;
+    });
+    ctx.save();
+    ctx.globalAlpha = 0.3; // one flat layer, so overlaps do not get darker
+    ctx.drawImage(threatLayer, 0, 0, FW, FH);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#ff5a5a';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    caches.forEach(function (c) { // dashed line = movement limit
+      ctx.beginPath();
+      c.pts.forEach(function (pt, i) { if (i) ctx.lineTo(pt.x, pt.y); else ctx.moveTo(pt.x, pt.y); });
+      ctx.closePath();
+      ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  function threatViewActive() {
+    return units.some(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+  }
+
+  function zocGuideActive() {
+    return phase === 'player' && selected && selected.team === 'player' &&
+      selected.hp > 0 && !selected.acted && !selected.moved && selected.cls !== 'dragon';
+  }
+
+  function drawBlockade() {
+    if (phase !== 'player' || placing) return;
+    var selPlayer = selected && selected.team === 'player' && selected.hp > 0;
+    if (!isDragging && !selPlayer && !threatViewActive()) return;
+    var bl = blockadeLinks();
+    var strong = isDragging;
+    ctx.save();
+    // Footprint fill + union boundary for linked allies (and the ally
+    // being dragged/selected, so a forming link can be judged). Boundary
+    // arcs inside another ally's circle are skipped: the outer edge of
+    // the combined footprint is the line the enemy is stopped at.
+    bl.nodes.forEach(function (nd) {
+      var isSel = selPlayer && selected.id === nd.u.id;
+      if (!nd.linked && !isSel) return;
+      ctx.beginPath();
+      ctx.arc(nd.u.x, nd.u.y, nd.r, 0, Math.PI * 2);
+      ctx.fillStyle = strong ? 'rgba(56, 189, 248, 0.07)' : 'rgba(56, 189, 248, 0.05)';
+      ctx.fill();
+      var step = Math.PI / 45;
+      for (var pass = 0; pass < 2; pass++) {
+        ctx.beginPath();
+        var pen = false;
+        for (var k = 0; k <= 90; k++) {
+          var ang = k * step;
+          var x = nd.u.x + Math.cos(ang) * nd.r;
+          var y = nd.u.y + Math.sin(ang) * nd.r;
+          var insideOther = bl.nodes.some(function (o) {
+            return o !== nd && dist(x, y, o.u.x, o.u.y) < o.r - 1;
+          });
+          if (insideOther) { pen = false; continue; }
+          if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = pass === 0 ? 5 : (strong ? 2.8 : 2.2);
+        ctx.strokeStyle = pass === 0 ? 'rgba(8, 47, 73, 0.55)'
+          : (strong ? 'rgba(125, 211, 252, 0.98)' : 'rgba(125, 211, 252, 0.8)');
+        ctx.stroke();
+      }
+    });
+    // Links: ally-ally, ally-barrier, ally-edge.
+    function linkLine(x1, y1, x2, y2) {
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+      ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(8, 47, 73, 0.5)'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+      ctx.lineWidth = strong ? 3 : 2.4; ctx.strokeStyle = 'rgba(165, 243, 252, 0.92)'; ctx.stroke();
+    }
+    bl.pairs.forEach(function (pr) { linkLine(pr.a.u.x, pr.a.u.y, pr.b.u.x, pr.b.u.y); });
+    bl.barriers.forEach(function (ba) { linkLine(ba.node.u.x, ba.node.u.y, ba.x, ba.y); });
+    bl.edges.forEach(function (ed) { linkLine(ed.node.u.x, ed.node.u.y, ed.x, ed.y); });
+    // Nodes at pinch/contact points.
+    function nodeDiamond(x, y) {
+      ctx.beginPath();
+      ctx.moveTo(x, y - 6); ctx.lineTo(x + 6, y); ctx.lineTo(x, y + 6); ctx.lineTo(x - 6, y);
+      ctx.closePath();
+      ctx.fillStyle = '#ecfeff'; ctx.fill();
+      ctx.lineWidth = 1.6; ctx.strokeStyle = '#0284c7'; ctx.stroke();
+    }
+    bl.pairs.forEach(function (pr) { pr.pts.forEach(function (pt) { nodeDiamond(pt.x, pt.y); }); });
+    bl.barriers.forEach(function (ba) { nodeDiamond(ba.x, ba.y); });
+    bl.edges.forEach(function (ed) { nodeDiamond(ed.x, ed.y); });
+    ctx.restore();
+    if (bl.hasLink) {
+      drawRangeLabel(74, zocGuideActive() ? 34 : 14, '水色＝封鎖線（敵停止）', '#7dd3fc');
+    }
+  }
+
+  // ==================== Enemy intent arrows (敵の狙い) ====================
+  // Orange arrow = where the enemy is predicted to move next turn, ring =
+  // predicted stopping point, red ring = the ally it aims at. The
+  // prediction reuses the enemy AI's own evaluation (evaluateEnemyIntent),
+  // so it matches what the AI would do from the current formation; moving
+  // an ally while dragging redraws it live. Shown for tapped enemies
+  // (threat view, with a label) and for every enemy while an ally is
+  // being dragged (arrows only, so the field stays readable).
+  function drawIntentArrow(x1, y1, x2, y2, color, width, dash, shorten) {
+    var d = dist(x1, y1, x2, y2);
+    if (d < 4) return;
+    var ux = (x2 - x1) / d, uy = (y2 - y1) / d;
+    var ex = x2 - ux * (shorten || 0), ey = y2 - uy * (shorten || 0);
+    ctx.save();
+    ctx.setLineDash(dash || []);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(ex, ey);
+    ctx.lineWidth = width + 3.2; ctx.strokeStyle = 'rgba(9, 15, 28, 0.55)'; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(ex, ey);
+    ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
+    ctx.setLineDash([]);
+    var hx = ex, hy = ey, hs = 9 + width * 1.6;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.lineTo(hx - ux * hs - uy * hs * 0.45, hy - uy * hs + ux * hs * 0.45);
+    ctx.lineTo(hx - ux * hs + uy * hs * 0.45, hy - uy * hs - ux * hs * 0.45);
+    ctx.closePath();
+    ctx.fillStyle = color; ctx.fill();
+    ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(9, 15, 28, 0.7)'; ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawEnemyIntents() {
+    if (phase !== 'player' || placing) return;
+    var tapped = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+    var list = isDragging
+      ? units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; })
+      : tapped;
+    if (!list.length) return;
+    var labelled = {};
+    tapped.forEach(function (u) { labelled[u.id] = true; });
+    ctx.save();
+    list.forEach(function (en) {
+      var it = evaluateEnemyIntent(en);
+      if (!it) return;
+      var isLabelled = !!labelled[en.id];
+      var alpha = isLabelled ? 1 : 0.78;
+      ctx.globalAlpha = alpha;
+      var color = it.kind === 'retreat' || it.kind === 'wait' ? '#facc15'
+        : (it.breach || it.kind === 'focus') ? '#ef4444' : '#fb923c';
+      var width = isLabelled ? 3.2 : 2.4;
+      var movedDist = dist(en.x, en.y, it.x, it.y);
+      if (it.kind === 'focus' && it.target) {
+        drawIntentArrow(en.x, en.y, it.target.x, it.target.y, color, width + 0.6, [7, 4], it.target.radius + 6);
+      } else if (movedDist >= 10) {
+        drawIntentArrow(en.x, en.y, it.x, it.y, color, width,
+          it.kind === 'retreat' ? [7, 5] : null, 8);
+        // Predicted stopping point.
+        ctx.beginPath();
+        ctx.arc(it.x, it.y, 9, 0, Math.PI * 2);
+        ctx.lineWidth = 2.2; ctx.strokeStyle = color; ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(it.x, it.y, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = color; ctx.fill();
+        if (it.stoppedBy && it.stoppedBy.length && !it.breach) {
+          // Violet bar across the arrow tip: the blockade line stops it here.
+          var d = movedDist, ux = (it.x - en.x) / d, uy = (it.y - en.y) / d;
+          ctx.beginPath();
+          ctx.moveTo(it.x - uy * 13, it.y + ux * 13);
+          ctx.lineTo(it.x + uy * 13, it.y - ux * 13);
+          ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(24, 12, 48, 0.6)'; ctx.stroke();
+          ctx.lineWidth = 3; ctx.strokeStyle = '#c4b5fd'; ctx.stroke();
+        }
+        if (it.target && it.canHit) {
+          drawIntentArrow(it.x, it.y, it.target.x, it.target.y, '#ef4444', width - 0.6, [5, 4], it.target.radius + 6);
+        } else if (it.breach) {
+          drawIntentArrow(it.x, it.y, bases.player.x, bases.player.y, '#ef4444', width, null, 16);
+        }
+      } else if (it.target && it.canHit) {
+        drawIntentArrow(en.x, en.y, it.target.x, it.target.y, color, width, [5, 4], it.target.radius + 6);
+      }
+      if (it.target && (it.canHit || it.kind === 'focus')) {
+        ctx.beginPath();
+        ctx.arc(it.target.x, it.target.y, it.target.radius + 7, 0, Math.PI * 2);
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2.4; ctx.strokeStyle = '#ef4444'; ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (isLabelled || it.breach) {
+        var lx = (en.x + it.x) / 2, ly = (en.y + it.y) / 2 - 16;
+        if (it.kind === 'focus' && it.target) { lx = (en.x + it.target.x) / 2; ly = (en.y + it.target.y) / 2 - 16; }
+        drawRangeLabel(lx, ly, intentShortLabel(it), it.breach ? '#fca5a5' : '#fdba74');
+      }
+      ctx.globalAlpha = 1;
+    });
+    ctx.restore();
+    drawRangeLabel(FW - 74, 14, '橙＝敵の狙い（予測）', '#fdba74');
+  }
+
+
+  function render() {
+    if (!ctx) return;
+    syncDebugLvButtons();
+    drawTerrain();
+    drawBase(bases.player, 'player');
+    drawBase(bases.enemy, 'enemy');
+    drawThreats();
+    drawSupportLinks();
+    drawFocusLines();
+
+    if (selected && selected.team === 'player' && rayCache && !selected.moved && !(selected.team === 'player' && selected.acted)) {
+      drawMovePolygon(rayCache, selected.team === 'player');
+    }
+    if (selected && selected.team === 'player') {
+      drawAttackCircle(selected);
+    }
+    if (selected && selected.moved && !selected.acted && selected.moveOrigin) {
+      // Show where the locked move started (the spot キャンセル returns to)
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(255, 232, 163, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(selected.moveOrigin.x, selected.moveOrigin.y);
+      ctx.lineTo(selected.x, selected.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(selected.moveOrigin.x, selected.moveOrigin.y, 7, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffe8a3';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Clarity guides over the range fills, under the units themselves.
+    drawZocRanges();
+    drawBlockade();
+    drawGuardRanges();
+    if (placing) drawPlacementGuides();
+
+    // Painter's order: lower units in front so overlapping sprites stay
+    // readable; the selected (dragged) unit is always on top.
+    var drawOrder = units.filter(function (u) { return u.hp > 0; })
+      .sort(function (a, b) { return a.y - b.y; });
+    if (selected) {
+      var selIdx = drawOrder.indexOf(selected);
+      if (selIdx !== -1) { drawOrder.splice(selIdx, 1); drawOrder.push(selected); }
+    }
+    for (var i = 0; i < drawOrder.length; i++) drawUnit(drawOrder[i]);
+    drawEnemyIntents();
+
+    var nowMs = performance.now();
+    drawFxGhosts(nowMs);
+    drawFx(nowMs);
+
+    for (var p = 0; p < popups.length; p++) {
+      var pop = popups[p];
+      var age = nowMs - (pop.t0 || 0);
+      if (age < 0) continue; // waits for its hit moment
+      var q = Math.min(1, age / (pop.dur || 1100));
+      var scale = 1, rise = 0, alpha = 1;
+      if (!reduceMotion) {
+        if (q < 0.16) { var bq = q / 0.16; scale = 0.4 + 0.95 * (1 - Math.pow(1 - bq, 3)); }
+        else if (q < 0.3) scale = 1.35 - 0.35 * ((q - 0.16) / 0.14);
+        rise = 24 * (1 - Math.pow(1 - Math.min(1, q * 1.2), 3));
+      }
+      if (q > 0.72) alpha = 1 - (q - 0.72) / 0.28;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = 'bold ' + ((pop.size || 20) * scale) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 4;
+      ctx.strokeText(pop.text, pop.x, pop.y - rise);
+      ctx.fillStyle = pop.color;
+      ctx.fillText(pop.text, pop.x, pop.y - rise);
+      ctx.restore();
+    }
+  }
+
+  function showPopups(items, flashIds, duration) {
+    var total = duration || 1100;
+    var nowMs = performance.now();
+    popups = items;
+    for (var i = 0; i < popups.length; i++) {
+      var delay = popups[i].delay || 0;
+      popups[i].t0 = nowMs + delay;
+      popups[i].dur = Math.max(200, total - delay);
+    }
+    hitFlashIds = flashIds || {};
+    render();
+    ensureAnimLoop();
+    if (flashTimer) clearTimeout(flashTimer);
+    // White hit-flash is a brief impact blink, not held for the whole popup.
+    flashTimer = setTimeout(function () { hitFlashIds = {}; flashTimer = null; render(); }, 300);
+    if (popupTimer) clearTimeout(popupTimer);
+    popupTimer = setTimeout(function () {
+      popups = [];
+      hitFlashIds = {};
+      healingBaseTeam = null;
+      popupTimer = null;
+      lastLvMsg = null;
+      render();
+      if (phase === 'player' && !selected) updateInfoBar();
+    }, total);
+  }
+
+  // ==================== Attack effects (visual only) ====================
+  // Game state (HP / acted / win-lose) settles immediately in the combat
+  // functions; these effects only sync what is seen and heard: the attacker
+  // lunges (or recoils), a class-shaped effect travels, the defender flashes
+  // white and recoils at the hit moment, damage numbers pop then, and a
+  // defeated unit fades out as light particles. One effect runs 0.48-0.6s.
+  var FX_TIMING = {
+    knight:  { dur: 480, hit: 0.34, lunge: 15 },
+    soldier: { dur: 480, hit: 0.34, lunge: 13 },
+    archer:  { dur: 540, hit: 0.55, lunge: -6 },
+    armor:   { dur: 520, hit: 0.38, lunge: 10 },
+    mage:    { dur: 580, hit: 0.58, lunge: -6 },
+    giant:   { dur: 540, hit: 0.40, lunge: 11 },
+    dragon:  { dur: 600, hit: 0.46, lunge: 9 },
+    demon:   { dur: 540, hit: 0.36, lunge: 13 }
+  };
+  function fxHitMs(cls) {
+    var t = FX_TIMING[cls] || FX_TIMING.soldier;
+    return reduceMotion ? 60 : Math.round(t.dur * t.hit);
+  }
+  function addAttackFx(atk, def, opts) {
+    opts = opts || {};
+    var t = FX_TIMING[atk.cls] || FX_TIMING.soldier;
+    var fx = {
+      t0: performance.now() + (opts.delay || 0),
+      dur: reduceMotion ? 200 : t.dur,
+      hit: reduceMotion ? 0.3 : t.hit,
+      lunge: reduceMotion ? 0 : t.lunge,
+      cls: atk.cls,
+      atkId: atk.id, ax: atk.x, ay: atk.y,
+      defId: def.id, dx: def.x, dy: def.y, defR: def.radius,
+      effective: !!opts.effective,
+      defeated: !!opts.defeated,
+      ghost: opts.defeated ? { cls: def.cls, team: def.team, x: def.x, y: def.y, radius: def.radius, cost: def.cost, icon: def.icon } : null,
+      seed: Math.random() * 1000
+    };
+    fxList.push(fx);
+    ensureAnimLoop();
+    return fx;
+  }
+  function clearFx() {
+    fxList = [];
+    if (fxRaf) { cancelAnimationFrame(fxRaf); fxRaf = null; }
+  }
+  function fxRemainingMs() {
+    var nowMs = performance.now(), left = 0;
+    for (var i = 0; i < fxList.length; i++) left = Math.max(left, fxList[i].t0 + fxList[i].dur - nowMs);
+    return left;
+  }
+  function ensureAnimLoop() {
+    if (fxRaf) return;
+    var tick = function () {
+      fxRaf = null;
+      var nowMs = performance.now();
+      fxList = fxList.filter(function (fx) { return nowMs < fx.t0 + fx.dur + 40; });
+      render();
+      if (fxList.length || popups.length) fxRaf = requestAnimationFrame(tick);
+    };
+    fxRaf = requestAnimationFrame(tick);
+  }
+  // Per-unit visual offset/flash/alpha from any running effect.
+  function fxUnitState(u) {
+    if (!fxList.length) return null;
+    var nowMs = performance.now(), st = null;
+    for (var i = 0; i < fxList.length; i++) {
+      var fx = fxList[i];
+      var p = (nowMs - fx.t0) / fx.dur;
+      if (p < 0 || p > 1) continue;
+      var vx = fx.dx - fx.ax, vy = fx.dy - fx.ay;
+      var len = Math.hypot(vx, vy) || 1;
+      vx /= len; vy /= len;
+      if (fx.atkId === u.id) {
+        st = st || { dx: 0, dy: 0, flash: false, alpha: 1, acting: false };
+        var amp = fx.lunge * Math.sin(Math.PI * Math.min(1, p * 1.12));
+        st.dx += vx * amp; st.dy += vy * amp * 0.55;
+        st.acting = true;
+      }
+      if (fx.defId === u.id && p >= fx.hit) {
+        st = st || { dx: 0, dy: 0, flash: false, alpha: 1, acting: false };
+        var q = (p - fx.hit) / (1 - fx.hit);
+        if (!reduceMotion) {
+          var rec = 9 * Math.sin(Math.PI * Math.min(1, q * 1.25)) * (1 - q * 0.4);
+          st.dx += vx * rec; st.dy += vy * rec * 0.55;
+        }
+        if (p < fx.hit + 0.22) st.flash = true;
+      }
+    }
+    return st;
+  }
+  function fxRand(seed, i) {
+    var x = Math.sin(seed * 127.1 + i * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  }
+  function drawFxGhosts(nowMs) {
+    for (var i = 0; i < fxList.length; i++) {
+      var fx = fxList[i];
+      if (!fx.ghost) continue;
+      var p = (nowMs - fx.t0) / fx.dur;
+      if (p < 0 || p > 1) continue;
+      if (units.some(function (u) { return u.id === fx.defId && u.hp > 0; })) continue;
+      var g = fx.ghost;
+      var fade = p < fx.hit ? 1 : 1 - Math.min(1, (p - fx.hit) / (1 - fx.hit));
+      var spr = getUnitSprite(g.cls, g.team === 'player');
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, fade);
+      if (p >= fx.hit && p < fx.hit + 0.22) ctx.filter = 'brightness(2.4) saturate(0.15)';
+      if (spr) {
+        var sprH = g.cost >= 2 ? 84 : Math.round(64 * g.radius / 21);
+        var sprW = sprH * spr.width / spr.height;
+        ctx.drawImage(spr, g.x - sprW / 2, g.y + g.radius + 2 - sprH, sprW, sprH);
+      } else {
+        ctx.beginPath();
+        ctx.arc(g.x, g.y, g.radius, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.fillStyle = '#111';
+        ctx.font = 'bold 18px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(g.icon, g.x, g.y + 1);
+      }
+      ctx.restore();
+    }
+  }
+  function drawFx(nowMs) {
+    for (var i = 0; i < fxList.length; i++) drawOneFx(fxList[i], nowMs);
+  }
+  function drawOneFx(fx, nowMs) {
+    var p = (nowMs - fx.t0) / fx.dur;
+    if (p < 0 || p > 1) return;
+    var ax = fx.ax, ay = fx.ay - 26, dx = fx.dx, dy = fx.dy - 24;
+    var ang = Math.atan2(dy - ay, dx - ax);
+    var distAD = Math.hypot(dx - ax, dy - ay) || 1;
+    var scale = fx.effective ? 1.4 : 1;
+    var main = fx.effective ? '#ffd93b' : '#ffffff';
+    var hitQ = p >= fx.hit ? Math.min(1, (p - fx.hit) / (1 - fx.hit)) : -1;
+    ctx.save();
+    ctx.lineCap = 'round';
+
+    if (reduceMotion) {
+      // Brief impact ring only; no travel, lunge, or particles.
+      if (hitQ >= 0) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, (10 + 18 * hitQ) * scale, 0, Math.PI * 2);
+        ctx.strokeStyle = main;
+        ctx.globalAlpha = 0.8 * (1 - hitQ);
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    var travel = Math.min(1, p / fx.hit);
+    if (fx.cls === 'knight') {
+      // Lance thrust: a bright line spearing from attacker to defender.
+      var ex = ax + (dx - ax) * travel, ey = ay + (dy - ay) * travel;
+      var tail = Math.max(0, travel - 0.45);
+      ctx.globalAlpha = p < fx.hit + 0.18 ? 0.95 : Math.max(0, 1 - (p - fx.hit - 0.18) / 0.2);
+      ctx.strokeStyle = fx.effective ? '#ffd93b' : '#bfe9ff';
+      ctx.lineWidth = 6 * scale;
+      ctx.beginPath(); ctx.moveTo(ax + (dx - ax) * tail, ay + (dy - ay) * tail); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2 * scale;
+      ctx.beginPath(); ctx.moveTo(ax + (dx - ax) * tail, ay + (dy - ay) * tail); ctx.lineTo(ex, ey); ctx.stroke();
+    } else if (fx.cls === 'soldier' || fx.cls === 'demon') {
+      // Sword arc sweeping across the defender (greatsword: wider, slower).
+      var sweep = Math.min(1, p / (fx.hit + 0.16));
+      var rad = (fx.defR + (fx.cls === 'demon' ? 26 : 17)) * scale;
+      var a0 = ang - 2.1 + sweep * 1.7;
+      ctx.globalAlpha = sweep < 1 ? 0.9 : Math.max(0, 1 - (p - fx.hit - 0.16) / 0.22);
+      ctx.strokeStyle = fx.effective ? '#ffd93b' : (fx.cls === 'demon' ? '#ffb3a0' : '#cfe8ff');
+      ctx.lineWidth = (fx.cls === 'demon' ? 10 : 7) * scale;
+      ctx.beginPath(); ctx.arc(dx, dy, rad, a0, a0 + 1.55); ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.6 * scale;
+      ctx.beginPath(); ctx.arc(dx, dy, rad, a0 + 0.12, a0 + 1.43); ctx.stroke();
+    } else if (fx.cls === 'archer') {
+      if (p < fx.hit) {
+        // Arrow on a shallow arc, oriented along its flight.
+        var px = ax + (dx - ax) * travel;
+        var py = ay + (dy - ay) * travel - Math.sin(Math.PI * travel) * Math.min(26, distAD * 0.16);
+        var vx = dx - ax, vy = (dy - ay) - Math.cos(Math.PI * travel) * Math.PI * Math.min(26, distAD * 0.16);
+        var va = Math.atan2(vy, vx);
+        var bx = px - Math.cos(va) * 17, by = py - Math.sin(va) * 17;
+        ctx.strokeStyle = '#f5deb3';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(px, py); ctx.stroke();
+        ctx.fillStyle = fx.effective ? '#ffd93b' : '#e8f4ff';
+        ctx.beginPath();
+        ctx.moveTo(px + Math.cos(va) * 6, py + Math.sin(va) * 6);
+        ctx.lineTo(px + Math.cos(va + 2.6) * 6, py + Math.sin(va + 2.6) * 6);
+        ctx.lineTo(px + Math.cos(va - 2.6) * 6, py + Math.sin(va - 2.6) * 6);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(bx, by); ctx.lineTo(bx - Math.cos(va - 0.5) * 6, by - Math.sin(va - 0.5) * 6);
+        ctx.moveTo(bx, by); ctx.lineTo(bx - Math.cos(va + 0.5) * 6, by - Math.sin(va + 0.5) * 6);
+        ctx.stroke();
+      }
+    } else if (fx.cls === 'mage') {
+      if (p < fx.hit + 0.1) {
+        // Magic bolt with a fading trail, bursting on arrival.
+        for (var tr = 4; tr >= 0; tr--) {
+          var tt = Math.max(0, travel - tr * 0.07);
+          var ox = ax + (dx - ax) * tt;
+          var oy = ay + (dy - ay) * tt - Math.sin(Math.PI * tt) * 12;
+          var orad = (tr === 0 ? 8.5 : 8.5 - tr * 1.5) * scale;
+          ctx.globalAlpha = tr === 0 ? 0.95 : 0.34 - tr * 0.06;
+          ctx.fillStyle = tr === 0 ? '#ffffff' : (fx.effective ? '#ffd93b' : '#a78bfa');
+          ctx.beginPath(); ctx.arc(ox, oy, Math.max(1.5, orad), 0, Math.PI * 2); ctx.fill();
+          if (tr === 0) {
+            ctx.globalAlpha = 0.4;
+            ctx.fillStyle = fx.effective ? '#ffd93b' : '#8b5cf6';
+            ctx.beginPath(); ctx.arc(ox, oy, 15 * scale, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+    } else if (fx.cls === 'dragon') {
+      // Flame breath: a flickering cone from the dragon to the defender.
+      var reach = Math.min(1, travel * 1.15);
+      var fx2 = ax + (dx - ax) * reach, fy2 = ay + (dy - ay) * reach;
+      var flick = 0.85 + 0.3 * Math.sin(nowMs * 0.09 + fx.seed);
+      var fadeFlame = p < fx.hit + 0.14 ? 1 : Math.max(0, 1 - (p - fx.hit - 0.14) / 0.24);
+      var layers = [
+        { w: 30, c: 'rgba(234,88,12,0.55)' },
+        { w: 20, c: 'rgba(249,115,22,0.75)' },
+        { w: 11, c: 'rgba(253,224,71,0.9)' }
+      ];
+      for (var li = 0; li < layers.length; li++) {
+        var wHalf = layers[li].w * scale * flick * (0.35 + 0.65 * reach);
+        var nx = Math.cos(ang + Math.PI / 2), ny = Math.sin(ang + Math.PI / 2);
+        ctx.globalAlpha = fadeFlame;
+        ctx.fillStyle = fx.effective && li === 2 ? 'rgba(255,255,255,0.95)' : layers[li].c;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.quadraticCurveTo((ax + fx2) / 2 + nx * wHalf, (ay + fy2) / 2 + ny * wHalf, fx2, fy2);
+        ctx.quadraticCurveTo((ax + fx2) / 2 - nx * wHalf, (ay + fy2) / 2 - ny * wHalf, ax, ay);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    if (hitQ >= 0) {
+      // Impact: radiating sparks for every class; a ground shockwave ring
+      // carries armor / giant blows (and any defeat).
+      var sparkLen = (13 + 20 * hitQ) * scale;
+      ctx.globalAlpha = Math.max(0, 1 - hitQ * 1.5);
+      ctx.strokeStyle = main;
+      ctx.lineWidth = 2.6 * scale;
+      for (var s = 0; s < 7; s++) {
+        var sa = ang + (s / 7) * Math.PI * 2 + fx.seed;
+        var r1 = 5 + 9 * hitQ;
+        ctx.beginPath();
+        ctx.moveTo(dx + Math.cos(sa) * r1, dy + Math.sin(sa) * r1);
+        ctx.lineTo(dx + Math.cos(sa) * (r1 + sparkLen * (0.6 + fxRand(fx.seed, s) * 0.6)),
+                   dy + Math.sin(sa) * (r1 + sparkLen * (0.6 + fxRand(fx.seed, s) * 0.6)));
+        ctx.stroke();
+      }
+      if (fx.cls === 'armor' || fx.cls === 'giant' || fx.defeated || fx.effective) {
+        var ringR = (9 + 40 * hitQ) * scale;
+        ctx.globalAlpha = 0.75 * (1 - hitQ);
+        ctx.strokeStyle = fx.effective ? '#ffd93b' : (fx.cls === 'giant' ? '#fca5a5' : '#e2e8f0');
+        ctx.lineWidth = Math.max(1, 6 * (1 - hitQ)) * scale;
+        ctx.beginPath();
+        ctx.ellipse(fx.dx, fx.dy + fx.defR - 2, ringR, ringR * 0.34, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(dx, dy, ringR * 0.72, 0, Math.PI * 2);
+        ctx.lineWidth = Math.max(1, 3.4 * (1 - hitQ)) * scale;
+        ctx.stroke();
+      }
+      if (fx.defeated) {
+        // Dissolve into rising light particles.
+        for (var pi = 0; pi < 18; pi++) {
+          var pa = fxRand(fx.seed, pi + 20) * Math.PI * 2;
+          var pv = 22 + fxRand(fx.seed, pi + 40) * 46;
+          var pxx = dx + Math.cos(pa) * pv * hitQ;
+          var pyy = dy + Math.sin(pa) * pv * hitQ * 0.7 - 34 * hitQ * hitQ;
+          ctx.globalAlpha = Math.max(0, 1 - hitQ) * 0.95;
+          ctx.fillStyle = pi % 3 === 0 ? '#ffd93b' : '#e0f2fe';
+          ctx.beginPath();
+          ctx.arc(pxx, pyy, (2.6 - 1.6 * hitQ) * (0.7 + fxRand(fx.seed, pi + 60) * 0.7), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // ==================== Header & Slim Footer UI ====================
+  function updateHeader() {
+    var badge = document.getElementById('turn-badge');
+    if (phase === 'player') {
+      badge.textContent = 'T' + turn + ' 味方';
+      badge.className = 'phase-badge';
+    } else if (phase === 'enemy') {
+      badge.textContent = 'T' + turn + ' 敵';
+      badge.className = 'phase-badge enemy';
+    } else {
+      badge.textContent = '決着';
+      badge.className = 'phase-badge';
+    }
+
+    document.getElementById('chapter-title').textContent = CHAPTERS[currentChapterIdx].shortTitle + '｜' + CHAPTERS[currentChapterIdx].goal.text;
+
+    var pAlive = units.filter(function (u) { return u.team === 'player' && u.hp > 0; }).length;
+    var eAlive = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; }).length;
+    document.getElementById('alive-badge').textContent = '青' + pAlive + ' 赤' + eAlive;
+    updateCancelButton();
+  }
+
+  function formatTerrainBadge(unit) {
+    var info = getTerrainMeta(unit.x, unit.y);
+    var def = info.meta.def;
+    var defStr = def >= 0 ? '守+' + def : '守' + def;
+    var mult = COST_PROFILES[unit.cls][info.type];
+    if (unit.cls === 'soldier' && unit.promoted && mult < 999) mult = 1.0;
+    var multStr = mult >= 999 ? '不可' : 'x' + mult.toFixed(1);
+    var cls = 'terrain-badge' + (def > 0 ? ' def-pos' : (def < 0 ? ' def-neg' : ''));
+    return '<span class="' + cls + '">' + info.meta.name + ' ' + defStr + ' / ' + multStr + '</span>';
+  }
+
+  function formatSupportBadge(unit) {
+    var sup = getSupportInfo(unit);
+    if (sup.count >= 1) {
+      var label = sup.isMax ? '連携+2 MAX: 攻+30% 守+2' : ('連携+' + sup.count + ': 攻+' + sup.atkPct + '% 守+' + sup.defBonus);
+      return '<span class="synergy-badge">' + label + '</span>';
+    }
+    if (unit.team === 'player' && isThreatenedByEnemy(unit)) {
+      return '<span class="isolated-badge">孤立!</span>';
+    }
+    return '';
+  }
+
+  function formatExpHtml(unit) {
+    if (unit.team !== 'player') return '';
+    if (unit.lv >= MAX_LV) {
+      return '<span class="exp-wrap">MAX</span>';
+    }
+    var pct = Math.min(100, Math.round((unit.exp / EXP_TO_LEVEL) * 100));
+    return (
+      '<span class="exp-wrap">' +
+        '<span class="exp-bar"><span class="exp-fill" style="width:' + pct + '%;display:block;"></span></span>' +
+        '<span>' + unit.exp + '/100</span>' +
+      '</span>'
+    );
+  }
+
+  function updateInfoBar(customHtml) {
+    var bar = document.getElementById('info-bar');
+    if (placing) { updatePlacementBar(bar); return; }
+    if (customHtml) {
+      bar.innerHTML = customHtml;
+      return;
+    }
+    if (!selected) {
+      if (lastLvMsg) {
+        bar.innerHTML = '<div class="hint-lv">★ ' + lastLvMsg + '</div>';
+      } else if (hasAnyFocusTarget() && phase === 'player') {
+        bar.innerHTML = '<div class="hint-focus">★ 集中攻撃可！黄色の二重枠の敵をダブルタップ（+40 EXP）</div>';
+      } else {
+        bar.innerHTML = '<div class="hint">' + CHAPTERS[currentChapterIdx].story + '</div>';
+      }
+      return;
+    }
+
+    var iconCls = selected.team === 'player' ? 'player' : 'enemy';
+    var lvChip = selected.team === 'player'
+      ? '<span class="lv-chip' + (selected.promoted ? ' promoted' : '') + '">L' + selected.lv + (selected.promoted ? '★' : '') + '</span>'
+      : (selected.retreating ? '<span class="retreat-chip">撤退中</span>' : '');
+    var baseChip = selected.baseHealLeft > 0
+      ? '<span class="base-badge">物資: ' + selected.baseHealLeft + '</span>'
+      : '<span class="base-badge used">物資切れ</span>';
+    var terrainHtml = formatTerrainBadge(selected);
+    var supHtml = formatSupportBadge(selected);
+    var weakHtml = supHtml ? '' : ('<span class="weak-badge">' + (WEAK_LABELS[selected.cls] || '') + '</span>');
+    var expHtml = formatExpHtml(selected);
+
+    var rightHtml = '';
+    if (selected.team === 'player' && !selected.acted && dropState === 'dropped') {
+      if (targetsInRange.length === 1 && lockedTarget) {
+        var fc = focusMap[lockedTarget.id] ? focusMap[lockedTarget.id].length : 0;
+        var est = calcDamage(selected, lockedTarget);
+        var effText = est.effective ? ' 特効!' : '';
+        // counter preview
+        var ctrText = '';
+        if (fc >= 2) {
+          var cu = focusCounterUnit(lockedTarget, focusMap[lockedTarget.id]);
+          if (cu) ctrText = ' 反撃:' + plateName(cu) + '-' + calcDamage(lockedTarget, cu).dmg;
+        } else if (est.dmg < lockedTarget.hp && isInAttackCircle(lockedTarget, selected)) {
+          ctrText = '／受' + calcDamage(lockedTarget, selected).dmg;
+        }
+        var atkHtml = fc >= 2
+          ? '<button id="btn-focus" class="focus-btn">★集中×' + fc + effText + ctrText + '</button>'
+          : '<button id="btn-attack" class="atk-btn">⚔与' + est.dmg + ctrText + effText + ')</button>';
+        rightHtml =
+          '<div class="act-btns">' +
+            atkHtml +
+            '<button id="btn-wait" class="wait-btn">待機</button>' +
+            '<button id="btn-undo" class="undo-btn" title="一つ前の行動をキャンセル">↩キャンセル</button>' +
+          '</div>';
+      } else if (targetsInRange.length >= 2) {
+        rightHtml =
+          '<div class="act-btns">' +
+            '<span class="status-msg">' + (hasAnyFocusTarget() ? 'ダブルタップ!' : '敵をタップ') + '</span>' +
+            '<button id="btn-wait" class="wait-btn">待機</button>' +
+            '<button id="btn-undo" class="undo-btn" title="一つ前の行動をキャンセル">↩キャンセル</button>' +
+          '</div>';
+      } else {
+        rightHtml =
+          '<div class="act-btns">' +
+            '<button id="btn-wait" class="wait-btn">待機</button>' +
+            '<button id="btn-undo" class="undo-btn" title="一つ前の行動をキャンセル">↩キャンセル</button>' +
+          '</div>';
+      }
+    } else if (hasAnyFocusTarget() && phase === 'player') {
+      rightHtml = '<span class="status-msg">★集中可!</span>';
+    }
+
+    var skill = '';
+    if (rightHtml && selected.team === 'player' && !selected.acted && dropState === 'dropped' && !selected.skillUsed) {
+      if (selected.cls === 'armor') skill = 'かばう';
+      else if (selected.cls === 'archer' && lockedTarget) skill = '狙撃';
+      else if (selected.cls === 'giant' && quakeTargets(selected).length) skill = '大地砕き';
+      else if (selected.cls === 'soldier') skill = '号令';
+      else if (selected.cls === 'mage' && lockedTarget) skill = '爆裂魔法';
+    }
+    if (skill) rightHtml = rightHtml.replace('<div class="act-btns">', '<div class="act-btns"><button id="btn-skill" class="focus-btn">' + skill + '</button>');
+
+    var selSup = getSupportInfo(selected);
+    var dispAtk = Math.round((selected.atk + (selected.buffAtk || 0)) * selSup.atkMult);
+    var dispDef = selected.def + (selected.buffDef || 0) + selSup.defBonus;
+    var bossSk = bossSkillOf(selected);
+    var bossRow = bossSk
+      ? '<div class="boss-skill-row">固有スキル「' + bossSk.name + '」：HPが半分以下になると次の敵ターン開始時に発動。' +
+        bossSk.desc + (selected.bossSkillUsed ? '（使用済）' : '（未使用）') + '</div>'
+      : '';
+    var intentRow = '';
+    if (selected.team === 'enemy' && phase === 'player') {
+      var selIntent = evaluateEnemyIntent(selected);
+      if (selIntent) {
+        intentRow = '<div class="intent-row' + (selIntent.breach ? ' danger' : '') +
+          '">次の狙い（予測）：' + intentLongLabel(selIntent) + '</div>';
+      }
+    }
+
+    bar.innerHTML =
+      '<div class="info-row">' +
+        '<div class="unit-title">' +
+          '<span class="unit-icon ' + iconCls + '">' + selected.icon + '</span>' +
+          '<span class="unit-name">' + dispName(selected) + '</span>' +
+          lvChip +
+          baseChip +
+          (selected.team === 'player' && selected.moved && !selected.acted ? '<span class="moved-chip">移動済</span>' : '') +
+          (selected.acted && selected.team === 'player' ? '<span class="stat-text">[済]</span>' : '') +
+        '</div>' +
+        '<div class="stat-text">HP<b>' + selected.hp + '/' + selected.maxHp + '</b> 攻<b>' + dispAtk + '</b> 守<b>' + dispDef + '</b></div>' +
+      '</div>' +
+      '<div class="info-row">' +
+        '<div class="badges-wrap">' + terrainHtml + supHtml + weakHtml + expHtml + '</div>' +
+        rightHtml +
+      '</div>' + intentRow + bossRow;
+
+    var atkBtn = document.getElementById('btn-attack');
+    if (atkBtn) {
+      atkBtn.addEventListener('click', function () {
+        if (selected && lockedTarget) {
+          pushUndo(plateName(selected) + 'の攻撃');
+          performAttack(selected, lockedTarget);
+          clearSelectionAndCheckTurn();
+        }
+      });
+    }
+
+    var focusBtn = document.getElementById('btn-focus');
+    if (focusBtn) {
+      focusBtn.addEventListener('click', function () {
+        if (selected && lockedTarget && focusMap[lockedTarget.id] && focusMap[lockedTarget.id].length >= 2) {
+          pushUndo('集中攻撃');
+          performFocusAttack(lockedTarget, focusMap[lockedTarget.id]);
+          clearSelectionAndCheckTurn();
+        }
+      });
+    }
+
+    var skillBtn = document.getElementById('btn-skill');
+    if (skillBtn) {
+      skillBtn.addEventListener('click', function () {
+        if (!selected || selected.skillUsed) return;
+        pushUndo(plateName(selected) + 'のスキル');
+        useSkill(selected);
+        if (selected.cls === 'armor') {
+          selected.guarding = true; // does not consume the action
+          updateInfoBar();
+          render();
+          saveResume();
+        } else if (selected.cls === 'soldier') {
+          performRally(selected); // does not consume the action
+          updateAllMaps();
+          updateInfoBar();
+          render();
+          saveResume();
+        } else if (selected.cls === 'giant') {
+          performQuake(selected); // consumes the action
+          clearSelectionAndCheckTurn();
+        } else if (selected.cls === 'mage' && lockedTarget) {
+          performBlast(selected, lockedTarget); // consumes the action
+          clearSelectionAndCheckTurn();
+        } else if (lockedTarget) {
+          performAttack(selected, lockedTarget, true); // リーナ「狙撃」
+          clearSelectionAndCheckTurn();
+        }
+      });
+    }
+
+    var waitBtn = document.getElementById('btn-wait');
+    if (waitBtn) {
+      waitBtn.addEventListener('click', function () {
+        if (selected) {
+          pushUndo(plateName(selected) + 'の待機');
+          selected.acted = true;
+          clearSelectionAndCheckTurn();
+        }
+      });
+    }
+
+    var undoBtn = document.getElementById('btn-undo');
+    if (undoBtn) {
+      undoBtn.disabled = (undoStack.length === 0);
+      undoBtn.addEventListener('click', function () {
+        undoLastAction();
+      });
+    }
+  }
+
+  function clearSelectionAndCheckTurn() {
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    collidedUnitIds = {};
+    targetsInRange = [];
+    lockedTarget = null;
+    updateAllMaps();
+    updateHeader();
+    updateInfoBar();
+    render();
+    if (checkVictoryOrDefeat()) return;
+    saveResume();
+    checkAutoEnemyTurn();
+  }
+
+  function checkAutoEnemyTurn() {
+    if (phase !== 'player') return;
+    var anyUnacted = units.some(function (u) { return u.team === 'player' && !u.acted && u.hp > 0; });
+    if (!anyUnacted) {
+      updateInfoBar('<div class="hint-enemy">全味方が行動終了！敵ターンへ移行します…</div>');
+      scheduleAi(function () {
+        if (phase === 'player') runEnemyTurn();
+      }, 650);
+    }
+  }
+
+  // ==================== Pointer Events ====================
+  function onPointerDown(evt) {
+    if (phase !== 'player') return;
+    evt.preventDefault();
+    if (placing) {
+      // Tap one ally, then another: their starting slots swap. Tapping
+      // the same ally or empty ground cancels the pick.
+      var ppt = getLogicalPoint(evt);
+      var hit = null;
+      for (var pi = units.length - 1; pi >= 0; pi--) {
+        var pu = units[pi];
+        if (pu.team === 'player' && pu.hp > 0 && dist(ppt.x, ppt.y, pu.x, pu.y) <= pu.radius + 14) { hit = pu; break; }
+      }
+      if (!hit || placeSel === hit) {
+        placeSel = null;
+      } else if (!placeSel) {
+        placeSel = hit;
+      } else {
+        var tx = placeSel.x, ty = placeSel.y;
+        placeSel.x = hit.x; placeSel.y = hit.y;
+        hit.x = tx; hit.y = ty;
+        placeSel = null;
+        placeSound();
+        showPopups([{ x: hit.x, y: hit.y - hit.radius - 18, text: '入れ替え', color: '#ffe8a3', size: 14 }], {}, 800);
+      }
+      updateAllMaps();
+      updateInfoBar();
+      render();
+      return;
+    }
+    var pt = getLogicalPoint(evt);
+    var hitUnit = findUnitAt(pt.x, pt.y);
+    var now = Date.now();
+
+    if (hitUnit && hitUnit.team === 'enemy') {
+      var parts = focusMap[hitUnit.id] || [];
+      if (parts.length >= 2) {
+        if (lastEnemyTap.id === hitUnit.id && (now - lastEnemyTap.time) <= DOUBLE_TAP_MS) {
+          lastEnemyTap.id = null;
+          lastEnemyTap.time = 0;
+          pushUndo('集中攻撃');
+          performFocusAttack(hitUnit, parts);
+          clearSelectionAndCheckTurn();
+          return;
+        }
+        lastEnemyTap.id = hitUnit.id;
+        lastEnemyTap.time = now;
+      } else {
+        lastEnemyTap.id = null;
+        lastEnemyTap.time = 0;
+      }
+    } else {
+      lastEnemyTap.id = null;
+      lastEnemyTap.time = 0;
+    }
+
+    if (selected && selected.team === 'player' && !selected.acted && hitUnit && hitUnit.team === 'enemy') {
+      if (isInAttackCircle(selected, hitUnit)) {
+        var fList = focusMap[hitUnit.id] || [];
+        if (fList.length < 2) {
+          pushUndo(plateName(selected) + 'の攻撃');
+          performAttack(selected, hitUnit);
+          clearSelectionAndCheckTurn();
+          return;
+        } else {
+          lockedTarget = hitUnit;
+          dropState = 'dropped';
+          updateInfoBar();
+          render();
+          return;
+        }
+      }
+    }
+
+    if (hitUnit && hitUnit.team === 'enemy') {
+      threatIds[hitUnit.id] = !threatIds[hitUnit.id];
+      selected = threatIds[hitUnit.id] ? hitUnit : null;
+      rayCache = null;
+      lockedTarget = null;
+      targetsInRange = [];
+      updateInfoBar();
+      render();
+      return;
+    }
+
+    if (hitUnit && hitUnit.team === 'player' && !hitUnit.acted) {
+      selected = hitUnit;
+      if (hitUnit.moved) {
+        // Movement was already locked by an earlier drag-release this turn:
+        // selecting is allowed (attack / wait / cancel), dragging is not.
+        rayCache = computeRayCache(hitUnit, hitUnit.moveOrigin.x, hitUnit.moveOrigin.y);
+        isDragging = false;
+        dropState = 'dropped';
+        pendingMoveSnapshot = null;
+      } else {
+        rayCache = computeRayCache(hitUnit, hitUnit.x, hitUnit.y);
+        isDragging = true;
+        dropState = 'idle';
+        pendingMoveSnapshot = captureSnapshot(plateName(hitUnit) + 'の移動');
+        walkStart(hitUnit);
+        if (canvas.setPointerCapture) {
+          try { canvas.setPointerCapture(evt.pointerId); } catch (err) {}
+        }
+      }
+      collidedUnitIds = {};
+      updateAllMaps();
+      targetsInRange = findTargetsInRange(selected);
+      lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+      updateInfoBar();
+      render();
+      updateCancelButton();
+      return;
+    }
+
+    if (hitUnit) {
+      selected = hitUnit;
+      rayCache = computeRayCache(hitUnit, hitUnit.x, hitUnit.y);
+      isDragging = false;
+      dropState = 'idle';
+      pendingMoveSnapshot = null;
+      collidedUnitIds = {};
+      targetsInRange = [];
+      lockedTarget = null;
+      updateInfoBar();
+      render();
+      updateCancelButton();
+      return;
+    }
+
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    collidedUnitIds = {};
+    targetsInRange = [];
+    lockedTarget = null;
+    updateInfoBar();
+    render();
+    updateCancelButton();
+  }
+
+  function onPointerMove(evt) {
+    if (!isDragging || !selected || !rayCache) return;
+    evt.preventDefault();
+    var pt = getLogicalPoint(evt);
+    var clamped = clampToRayCache(pt.x, pt.y, rayCache);
+    var res = resolveCollision(clamped.x, clamped.y, selected, function (px, py) {
+      return clampToRayCache(px, py, rayCache);
+    });
+
+    if (!res.blocked) {
+      selected.x = res.x;
+      selected.y = res.y;
+      walkMove(selected);
+    }
+    collidedUnitIds = res.bumpedIds;
+    if (res.collided) collidedUnitIds[selected.id] = true;
+
+    updateAllMaps();
+    targetsInRange = findTargetsInRange(selected);
+    lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+    updateInfoBar();
+    render();
+  }
+
+  function onPointerUp(evt) {
+    if (!isDragging) return;
+    evt.preventDefault();
+    isDragging = false;
+    collidedUnitIds = {};
+    if (canvas.releasePointerCapture) {
+      try { canvas.releasePointerCapture(evt.pointerId); } catch (err) {}
+    }
+
+    if (selected && rayCache) {
+      var finalRes = resolveCollision(selected.x, selected.y, selected, function (px, py) {
+        return clampToRayCache(px, py, rayCache);
+      });
+      if (finalRes.blocked) {
+        selected.x = rayCache.ox;
+        selected.y = rayCache.oy;
+        pendingMoveSnapshot = null;
+      } else {
+        selected.x = finalRes.x;
+        selected.y = finalRes.y;
+        if (dist(selected.x, selected.y, rayCache.ox, rayCache.oy) >= MOVE_LOCK_MIN_DIST) {
+          // Finger released after a real drag: movement is locked for this
+          // turn, even if another unit is grabbed in between. The unit can
+          // still attack or wait, and キャンセル undoes this move.
+          selected.moved = true;
+          selected.moveOrigin = { x: rayCache.ox, y: rayCache.oy };
+          pushUndoSnapshot(pendingMoveSnapshot);
+          placeSound();
+        } else {
+          // Barely moved (tap to inspect / dragged back): snap to the start
+          // spot so no movement is gained, and the unit may still be dragged.
+          selected.x = rayCache.ox;
+          selected.y = rayCache.oy;
+        }
+        pendingMoveSnapshot = null;
+      }
+      dropState = 'dropped';
+      updateAllMaps();
+      targetsInRange = findTargetsInRange(selected);
+      lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+      updateInfoBar();
+      render();
+      updateCancelButton();
+      if (!checkVictoryOrDefeat()) saveResume(); // breakthrough goal can be met by moving
+    }
+  }
+
+  function onPointerCancel(evt) {
+    if (!isDragging) return;
+    isDragging = false;
+    collidedUnitIds = {};
+    pendingMoveSnapshot = null;
+    if (selected && rayCache) {
+      selected.x = rayCache.ox;
+      selected.y = rayCache.oy;
+      dropState = 'idle';
+      updateAllMaps();
+      targetsInRange = findTargetsInRange(selected);
+      lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+      updateInfoBar();
+      render();
+    }
+    updateCancelButton();
+  }
+
+  // ==================== Sound effects (WebAudio synthesis, no files) ====================
+  var SE_KEY = 'senjyutsu-srpg-se';
+  var seOn = true; try { seOn = localStorage.getItem(SE_KEY) !== 'off'; } catch (e) {}
+  var ac = null, noiseBuf = null, seOut = null;
+  var walk = { x: 0, y: 0, d: 0, n: 0 };
+
+  function audio() {
+    if (!seOn) return null;
+    try {
+      if (!ac) {
+        ac = new (window.AudioContext || window.webkitAudioContext)();
+        noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+        var ch = noiseBuf.getChannelData(0);
+        for (var i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+        // Limiter-style compressor: attack peaks sit clearly above the BGM
+        // (volume 0.4) without clipping when several sounds overlap.
+        seOut = ac.createDynamicsCompressor();
+        seOut.threshold.value = -14;
+        seOut.knee.value = 8;
+        seOut.ratio.value = 12;
+        seOut.attack.value = 0.002;
+        seOut.release.value = 0.18;
+        seOut.connect(ac.destination);
+        // Silent blip inside the unlocking gesture (older iOS Safari).
+        var unlock = ac.createBufferSource();
+        unlock.buffer = ac.createBuffer(1, 1, ac.sampleRate);
+        unlock.connect(ac.destination);
+        unlock.start(0);
+      }
+      if (ac.state !== 'running') {
+        var resumed = ac.resume();
+        if (resumed && resumed.catch) resumed.catch(function () {});
+      }
+    } catch (e) { return null; }
+    return ac;
+  }
+  function env(src, vol, t, dur, filter) {
+    var g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    if (filter) { src.connect(filter); filter.connect(g); } else src.connect(g);
+    g.connect(seOut);
+  }
+  // filtered noise: cloth, leaves, water, hoof clicks
+  function hiss(type, freq, q, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0);
+    var src = ac.createBufferSource(), f = ac.createBiquadFilter();
+    src.buffer = noiseBuf; f.type = type; f.frequency.value = freq * (0.9 + Math.random() * 0.2); f.Q.value = q;
+    env(src, vol, t, dur, f);
+    src.start(t, Math.random() * 0.5, dur + 0.02);
+  }
+  // pitched tone sliding f1 -> f2: thuds, creaks, metal
+  function tone(wave, f1, f2, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0), o = ac.createOscillator();
+    var k = 0.93 + Math.random() * 0.14;
+    o.type = wave;
+    o.frequency.setValueAtTime(f1 * k, t);
+    o.frequency.exponentialRampToValueAtTime(f2 * k, t + dur);
+    env(o, vol, t, dur);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+
+  // stride = drag distance per step, so faster dragging sounds faster
+  var STRIDE = { knight: 30, soldier: 20, archer: 17, armor: 24, mage: 22, giant: 34, dragon: 40, demon: 30 };
+  function stepSound(u) {
+    if (!audio()) return;
+    var c = u.cls;
+    if (c === 'knight') {          // gallop: three hoofbeats
+      [0, 0.075, 0.15].forEach(function (d, i) {
+        hiss('bandpass', i === 2 ? 700 : 950, 7, 0.7, 0.05, d);
+        tone('sine', 150, 70, 0.3, 0.07, d);
+      });
+      if (walk.n % 6 === 0) tone('triangle', 2100, 1700, 0.03, 0.12);      // bridle jingle
+    } else if (c === 'soldier') {  // boots + creaking mail
+      hiss('lowpass', 600, 1, 0.45, 0.09);
+      hiss('highpass', 4500, 1, 0.09, 0.07, 0.03);
+      if (walk.n % 2) tone('sawtooth', 380, 520, 0.035, 0.11, 0.02);
+    } else if (c === 'armor') {    // heavy plate
+      tone('sine', 110, 50, 0.6, 0.13);
+      tone('square', 620, 590, 0.045, 0.09, 0.02);
+      tone('square', 933, 900, 0.03, 0.12, 0.02);
+      tone('sawtooth', 190, 260, 0.05, 0.14, 0.06);
+    } else if (c === 'archer') {   // light step + quiver rattle
+      hiss('bandpass', 1400, 1.5, 0.25, 0.05);
+      if (walk.n % 3 === 0) { tone('triangle', 900, 700, 0.07, 0.03, 0.02); tone('triangle', 1100, 850, 0.06, 0.03, 0.06); }
+    } else if (c === 'mage') {     // robe swish + staff chime
+      hiss('bandpass', 2600, 0.8, 0.14, 0.16);
+      if (walk.n % 4 === 0) { tone('sine', 1568, 1560, 0.06, 0.4); tone('sine', 2349, 2340, 0.035, 0.4, 0.03); }
+    } else if (c === 'dragon') {   // wing beat
+      hiss('lowpass', 420, 2, 0.8, 0.28);
+    } else {                       // giant / demon: ground shake
+      tone('sine', 85, 32, 0.9, 0.25);
+      hiss('lowpass', 220, 1, 0.6, 0.2);
+    }
+    var terrain = getTerrainAt(u.x, u.y);
+    var type = terrain && terrain.type ? terrain.type : terrain;
+    if (c !== 'dragon') {
+      if (type === 'water') hiss('bandpass', 1100, 1, 0.35, 0.18, 0.02);
+      if (type === 'forest' || type === 'bush') hiss('highpass', 3000, 0.7, 0.14, 0.13);
+    }
+  }
+  function walkStart(u) { walk.x = u.x; walk.y = u.y; walk.d = 0; walk.n = 0; stepSound(u); }
+  function walkMove(u) {
+    walk.d += dist(walk.x, walk.y, u.x, u.y); walk.x = u.x; walk.y = u.y;
+    if (walk.d >= (STRIDE[u.cls] || 22)) { walk.d = 0; walk.n++; stepSound(u); }
+  }
+  function enemyWalk(u) {
+    [0, 130, 260].forEach(function (ms) { setTimeout(function () { walk.n++; stepSound(u); }, ms); });
+  }
+  function placeSound() { if (audio()) { tone('sine', 320, 160, 0.3, 0.09); tone('triangle', 660, 660, 0.08, 0.07, 0.05); } }
+
+  // Noise sweep f1 -> f2: blade / arrow / flame whooshes.
+  function whoosh(type, f1, f2, q, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0);
+    var src = ac.createBufferSource(), f = ac.createBiquadFilter();
+    src.buffer = noiseBuf; f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f1, t);
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f2), t + dur);
+    env(src, vol, t, dur, f);
+    src.start(t, Math.random() * 0.5, dur + 0.02);
+  }
+  // Inharmonic metal partials: lance / sword / plate ring.
+  function clang(base, vol, dur, delay) {
+    tone('square', base, base * 0.98, vol, dur, delay);
+    tone('square', base * 1.51, base * 1.48, vol * 0.6, dur * 0.8, delay);
+    tone('triangle', base * 2.76, base * 2.7, vol * 0.35, dur * 0.55, delay);
+  }
+  // Body thump with a midrange click, so it reads on a phone speaker too.
+  function thump(f1, f2, vol, dur, delay) {
+    tone('sine', f1, f2, vol, dur, delay);
+    hiss('bandpass', 900, 1.2, vol * 0.4, 0.05, delay);
+  }
+
+  // One recognisable voice per class, loud enough to sit over the BGM.
+  function attackSound(cls) {
+    if (!audio()) return;
+    if (cls === 'knight') {          // lance thrust + metal ring
+      whoosh('bandpass', 800, 3000, 1.6, 0.85, 0.16);
+      clang(2350, 0.16, 0.22, 0.1);
+      thump(210, 80, 0.5, 0.14, 0.1);
+    } else if (cls === 'soldier') {  // sword slash
+      whoosh('bandpass', 3800, 900, 1.4, 0.95, 0.18);
+      clang(1750, 0.13, 0.18, 0.09);
+    } else if (cls === 'archer') {   // bowstring twang + arrow flight
+      tone('triangle', 340, 150, 0.55, 0.13);
+      tone('square', 680, 620, 0.1, 0.07, 0.01);
+      whoosh('bandpass', 1500, 3400, 2.2, 0.6, 0.24, 0.05);
+    } else if (cls === 'armor') {    // heavy blow + plate resonance
+      whoosh('lowpass', 1400, 300, 1, 0.7, 0.2);
+      thump(130, 45, 0.95, 0.24, 0.08);
+      clang(540, 0.2, 0.34, 0.08);
+    } else if (cls === 'mage') {     // magic bolt launch
+      tone('sawtooth', 280, 1650, 0.2, 0.32);
+      whoosh('bandpass', 900, 3000, 2.4, 0.65, 0.34, 0.04);
+      tone('sine', 1568, 1560, 0.14, 0.3, 0.1);
+      tone('sine', 2093, 2080, 0.1, 0.3, 0.17);
+    } else if (cls === 'giant') {    // ground-shaking slam
+      whoosh('lowpass', 900, 160, 1, 0.9, 0.26);
+      thump(95, 30, 1.0, 0.34, 0.1);
+      hiss('bandpass', 420, 1, 0.6, 0.2, 0.12);
+    } else if (cls === 'dragon') {   // roar + flame breath
+      tone('sawtooth', 115, 62, 0.4, 0.52);
+      tone('sawtooth', 172, 95, 0.26, 0.52, 0.02);
+      whoosh('bandpass', 500, 1100, 0.9, 0.85, 0.5);
+      whoosh('lowpass', 1600, 350, 1, 0.8, 0.5, 0.06);
+    } else {                         // demon (大将): heavy greatsword
+      whoosh('bandpass', 550, 2100, 1.3, 1.0, 0.24);
+      clang(880, 0.18, 0.3, 0.12);
+      thump(120, 40, 0.8, 0.22, 0.12);
+    }
+  }
+
+  // Impact layered on top of the swing, timed to the effect's hit moment.
+  function hitSound(kind, delay, volScale) {
+    if (!audio()) return;
+    var v = volScale || 1;
+    var d = delay || 0;
+    if (kind === 'defeat') {
+      thump(150, 32, 1.0 * v, 0.4, d);
+      hiss('lowpass', 850, 1, 0.75 * v, 0.32, d);
+      clang(1250, 0.16 * v, 0.4, d + 0.02);
+      tone('sawtooth', 620, 110, 0.14 * v, 0.42, d + 0.03);
+    } else if (kind === 'effective') {
+      hiss('bandpass', 2100, 1.4, 0.7 * v, 0.1, d);
+      clang(3200, 0.2 * v, 0.3, d);
+      thump(230, 85, 0.65 * v, 0.18, d);
+    } else {
+      hiss('bandpass', 1500, 1.3, 0.6 * v, 0.08, d);
+      thump(200, 75, 0.6 * v, 0.16, d);
+    }
+  }
+
+  // ==================== Scenario (synopsis + dialogue) ====================
+  // Chapter data carries synopsis / talkBefore / talkAfter; lines are
+  // [speaker, text] pairs shown one at a time, tap to advance, skip anytime.
+  var storyState = null; // { title, synopsis, lines, step, onDone } step -1 = synopsis
+
+  function renderStory() {
+    var st = storyState;
+    document.getElementById('story-title').textContent = st.title;
+    var syn = document.getElementById('story-synopsis');
+    syn.textContent = st.synopsis || '';
+    syn.style.display = st.synopsis ? 'block' : 'none';
+    var talk = document.getElementById('story-talk');
+    if (st.step < 0) {
+      talk.style.display = 'none';
+    } else {
+      talk.style.display = 'block';
+      var line = st.lines[st.step];
+      var speaker = document.getElementById('story-speaker');
+      speaker.textContent = line[0];
+      speaker.className = 'story-speaker' + (ENEMY_SPEAKERS[line[0]] ? ' enemy' : '');
+      document.getElementById('story-line').textContent = '「' + line[1] + '」';
+    }
+    var dots = document.getElementById('story-dots');
+    var total = st.lines.length + (st.synopsis ? 1 : 0);
+    var pos = st.step + (st.synopsis ? 1 : 0);
+    var html = '';
+    for (var i = 0; i < total; i++) html += '<i' + (i === pos ? ' class="on"' : '') + '></i>';
+    dots.innerHTML = html;
+  }
+
+  function showStory(title, synopsis, lines, onDone) {
+    if (!synopsis && (!lines || lines.length === 0)) {
+      if (onDone) onDone();
+      return;
+    }
+    storyState = {
+      title: title, synopsis: synopsis || null, lines: lines || [],
+      step: synopsis ? -1 : 0, onDone: onDone || null
+    };
+    renderStory();
+    document.getElementById('story-overlay').classList.add('show');
+  }
+
+  function finishStory() {
+    if (!storyState) return;
+    var cb = storyState.onDone;
+    storyState = null;
+    document.getElementById('story-overlay').classList.remove('show');
+    hideTutorial();
+    if (cb) cb();
+  }
+
+  function advanceStory() {
+    if (!storyState) return;
+    storyState.step++;
+    if (storyState.step >= storyState.lines.length) finishStory();
+    else renderStory();
+  }
+
+  function showChapterIntro() {
+    var ch = CHAPTERS[currentChapterIdx];
+    showStory(ch.title, ch.synopsis, ch.talkBefore, null);
+  }
+
+  function readTutorialSeen() {
+    try { return JSON.parse(localStorage.getItem(TUTORIAL_KEY)) || {}; } catch (e) { return {}; }
+  }
+
+  function hideTutorial() {
+    var tip = document.getElementById('tutorial-tip');
+    if (tip) tip.classList.remove('show');
+  }
+
+  function maybeShowTutorial() {
+    var tip = TUTORIALS[currentChapterIdx];
+    if (!tip) { hideTutorial(); return; }
+    var seen = readTutorialSeen();
+    if (seen[currentChapterIdx]) { hideTutorial(); return; }
+    seen[currentChapterIdx] = true;
+    try { localStorage.setItem(TUTORIAL_KEY, JSON.stringify(seen)); } catch (e) {}
+    document.getElementById('tutorial-title').textContent =
+      'チュートリアル｜第' + (currentChapterIdx + 1) + '章 ' + tip.title;
+    document.getElementById('tutorial-body').textContent = tip.body;
+    document.getElementById('tutorial-tip').classList.add('show');
+  }
+
+  // ==================== Sortie selection & placement UI ====================
+
+  function openSortie() {
+    var roster = units.filter(function (u) { return u.team === 'player'; });
+    var picked = {}, used = 0;
+    roster.forEach(function (u) {
+      if (!isInjured(u.cls) && used + u.cost <= SORTIE_CAP) { picked[u.id] = true; used += u.cost; }
+    });
+    var list = document.getElementById('sortie-list');
+    function draw() {
+      var cost = roster.reduce(function (n, u) { return n + (picked[u.id] ? u.cost : 0); }, 0);
+      var bossName = CHAPTERS[currentChapterIdx].bossName;
+      var bossWarn = (bossName && BOSS_SKILLS[bossName])
+        ? '\n⚠ ' + bossName + '固有「' + BOSS_SKILLS[bossName].name + '」：HP半分以下で次の敵ターンに発動。' + BOSS_SKILLS[bossName].desc
+        : '';
+      document.getElementById('sortie-info').textContent = (hardOn() ? '【高難度】' : '') + 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + bossWarn + (DEBUG_MODE ? '\nDEBUG: Lv-/Lv+でレベル変更' : '');
+      document.getElementById('btn-sortie-go').disabled = !cost || cost > SORTIE_CAP;
+      document.getElementById('btn-sortie-place').disabled = !cost || cost > SORTIE_CAP;
+      list.innerHTML = '';
+      roster.forEach(function (u) {
+        var hurt = isInjured(u.cls);
+        var row = document.createElement('div');
+        row.className = 'sortie-row';
+        var b = document.createElement('button');
+        b.className = 'chapter-opt' + (picked[u.id] ? ' active' : '');
+        b.disabled = hurt;
+        b.innerHTML = '<b>' + (picked[u.id] ? '✓ ' : '') + dispName(u) + '　コスト' + u.cost + '</b><span>Lv' + u.lv + (hurt ? '｜負傷中（この章は休み）' : (SKILL_TEXT[u.cls] ? '｜' + SKILL_TEXT[u.cls] : '')) + '</span>';
+        b.onclick = function () { picked[u.id] = !picked[u.id]; draw(); };
+        row.appendChild(b);
+        if (!DEBUG_MODE) {
+          list.appendChild(row);
+          return;
+        }
+        var dbg = document.createElement('div');
+        dbg.className = 'sortie-debug';
+        var minus = document.createElement('button');
+        minus.className = 'debug-btn';
+        minus.textContent = 'Lv-';
+        minus.title = 'DEBUG: レベルを1下げる';
+        minus.disabled = u.lv <= 1;
+        minus.onclick = function () { if (debugChangeLevel(u, -1)) draw(); };
+        var plus = document.createElement('button');
+        plus.className = 'debug-btn';
+        plus.textContent = 'Lv+';
+        plus.title = 'DEBUG: レベルを1上げる';
+        plus.disabled = u.lv >= MAX_LV;
+        plus.onclick = function () { if (debugChangeLevel(u, 1)) draw(); };
+        dbg.appendChild(minus);
+        dbg.appendChild(plus);
+        row.appendChild(dbg);
+        list.appendChild(row);
+      });
+    }
+    function confirmSortie(place) {
+      units = units.filter(function (u) { return u.team !== 'player' || picked[u.id]; });
+      sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
+      document.getElementById('sortie-overlay').classList.remove('show');
+      if (place) {
+        startPlacement(); // swap starting slots, then 戦闘開始
+      } else {
+        battleActive = true;
+        updateAllMaps(); updateHeader(); updateInfoBar(); render();
+        saveResume();
+        maybeShowTutorial();
+      }
+    }
+    document.getElementById('btn-sortie-go').onclick = function () { confirmSortie(false); };
+    document.getElementById('btn-sortie-place').onclick = function () { confirmSortie(true); };
+    draw();
+    document.getElementById('sortie-overlay').classList.add('show');
+  }
+
+  // ==================== Placement phase (swap starting slots) ====================
+  // Optional step between sortie selection and the battle: tap two
+  // allies to swap their initial positions (slots only, no free
+  // placement). 戦闘開始 begins the chapter exactly as 出撃 does.
+  function startPlacement() {
+    placing = true;
+    placeSel = null;
+    placeStart = {};
+    units.forEach(function (u) {
+      if (u.team === 'player') placeStart[u.id] = { x: u.x, y: u.y };
+    });
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    updateAllMaps(); updateHeader(); updateInfoBar(); render();
+  }
+
+  function finishPlacement() {
+    placing = false;
+    placeSel = null;
+    placeStart = {};
+    battleActive = true;
+    updateAllMaps(); updateHeader(); updateInfoBar(); render();
+    saveResume();
+    maybeShowTutorial();
+  }
+
+  function updatePlacementBar(bar) {
+    var msg = placeSel
+      ? plateName(placeSel) + 'を選択中。入れ替える味方をタップ（同じ味方タップで取消）'
+      : '配置入れ替え：味方を2人タップすると初期位置を入れ替えます';
+    bar.innerHTML =
+      '<div class="place-bar">' +
+        '<span class="place-hint">' + msg + '</span>' +
+        '<button id="btn-place-reset">配置を戻す</button>' +
+        '<button id="btn-place-start" class="primary">戦闘開始</button>' +
+      '</div>';
+    document.getElementById('btn-place-start').addEventListener('click', finishPlacement);
+    document.getElementById('btn-place-reset').addEventListener('click', function () {
+      units.forEach(function (u) {
+        var slot = placeStart[u.id];
+        if (slot) { u.x = slot.x; u.y = slot.y; }
+      });
+      placeSel = null;
+      updateAllMaps(); updateInfoBar(); render();
+    });
+  }
+
+  // ==================== Chapter loading, chapter select & init ====================
+
+  function loadChapter(idx, carryProgress, showIntro) {
+    battleActive = false;
+    resumeLoaded = false;
+    clearResume();
+    clearAiTimers();
+    if (popupTimer) {
+      clearTimeout(popupTimer);
+      popupTimer = null;
+    }
+    if (!carryProgress) {
+      resetPlayerProgress();
+      committedProgress = null;
+    }
+    if (!committedProgress) {
+      resetPlayerProgress();
+      committedProgress = JSON.parse(JSON.stringify(playerProgress));
+    }
+    playerProgress = JSON.parse(JSON.stringify(committedProgress));
+    writeSave(idx);
+    currentChapterIdx = idx;
+    var ch = CHAPTERS[idx];
+    terrains = ch.terrains;
+    bases = ch.bases;
+    units = ch.createUnits();
+    if (ch.lv && ch.lv > 1) { // pack-1 chapters: same enemy scaling as defineChapter
+      var upLv = ch.lv - 1;
+      units.forEach(function (u) {
+        if (u.team !== 'enemy') return;
+        u.lv = ch.lv; u.maxHp += upLv * 2; u.hp = u.maxHp;
+        u.atk += upLv; u.def += Math.floor(upLv / 2);
+      });
+    }
+    fillRoster();
+    applyStage4();
+    sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
+    document.getElementById('sortie-overlay').classList.remove('show');
+    if (ch.bossName) {
+      for (var bi = 0; bi < units.length; bi++) {
+        if (units[bi].team === 'enemy' && units[bi].cls === 'demon') units[bi].charName = ch.bossName;
+      }
+    }
+    threatIds = {};
+    baseStock = { player: ch.stock[0], enemy: ch.stock[1] };
+    syncBaseStock('player');
+    syncBaseStock('enemy');
+    turn = 1;
+    phase = 'player';
+    placing = false;
+    placeSel = null;
+    placeStart = {};
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    undoStack = [];
+    collidedUnitIds = {};
+    hitFlashIds = {};
+    healingBaseTeam = null;
+    targetsInRange = [];
+    lockedTarget = null;
+    lastEnemyTap = { id: null, time: 0 };
+    lastLvMsg = null;
+    popups = [];
+    clearFx();
+
+    document.getElementById('result-overlay').classList.remove('show');
+    document.getElementById('chapter-overlay').classList.remove('show');
+    storyState = null;
+    document.getElementById('story-overlay').classList.remove('show');
+    hideTutorial();
+
+    updateAllMaps();
+    updateHeader();
+    syncBattleBgm(); // no-op on the title screen and when the scene is unchanged
+    updateInfoBar('<div class="hint">勝利条件: ' + ch.goal.text + ' ／ ' + ch.story + '</div>');
+    render();
+    if (showIntro) { showChapterIntro(); openSortie(); }
+  }
+
+  function openChapterSelect() {
+    var list = document.getElementById('chapter-list');
+    list.innerHTML = '';
+    var n = totalStars();
+    var info = document.createElement('div');
+    info.className = 'chapter-opt';
+    info.innerHTML = '<b>★合計 ' + n + '/' + CHAPTERS.length * 3 + '</b>' + REWARDS.map(function (r) {
+      return '<span>' + (n >= r[0] ? '✓ ' : '🔒 ') + '★' + r[0] + '：' + r[1] + '</span>';
+    }).join('') + '<span>強化は次に始める章から反映</span>';
+    list.appendChild(info);
+    var mode = document.createElement('button');
+    mode.className = 'chapter-opt' + (hardOn() ? ' active' : '');
+    mode.disabled = !hardUnlocked();
+    mode.innerHTML = '<b>高難度モード：' + (hardOn() ? 'ON' : 'OFF') + '</b><span>' + (hardUnlocked() ? '敵のHP1.25倍・攻+2（章を選び直すと反映）' : '最終章クリアで解放') + '</span>';
+    mode.addEventListener('click', function () {
+      try { localStorage.setItem(HARD_KEY, hardOn() ? 'off' : 'on'); } catch (e) {}
+      openChapterSelect();
+    });
+    list.appendChild(mode);
+    for (var i = 0; i < CHAPTERS.length; i++) {
+      (function (idx) {
+        var ch = CHAPTERS[idx];
+        var btn = document.createElement('button');
+        btn.className = 'chapter-opt' + (idx === currentChapterIdx ? ' active' : '');
+        btn.innerHTML = '<b>' + ch.title + ' ' + '★★★'.slice(0, readStars()[idx] || 0) + '</b><span>' + ch.desc + '</span>';
+        btn.addEventListener('click', function () {
+          startGame(); // picking a chapter from the title screen starts play
+          loadChapter(idx, true, true);
+        });
+        list.appendChild(btn);
+      })(i);
+    }
+    document.getElementById('chapter-overlay').classList.add('show');
+  }
+
+  function resizeCanvas() {
+    if (!canvas || !ctx) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = FW * dpr;
+    canvas.height = FH * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    render();
+  }
+
+  function init() {
+    document.getElementById('title-overlay').style.backgroundImage =
+      'radial-gradient(ellipse 95% 60% at 50% 42%, rgba(9, 15, 28, 0.42), rgba(9, 15, 28, 0) 72%),' +
+      'linear-gradient(180deg, rgba(9, 15, 28, 0.62) 0%, rgba(9, 15, 28, 0.48) 42%, rgba(9, 15, 28, 0.78) 100%),' +
+      'url("' + TITLE_BG_SRC + '")';
+    initBgm();
+    canvas = document.getElementById('game-canvas');
+    ctx = canvas.getContext('2d');
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerCancel);
+
+    document.getElementById('btn-cancel').addEventListener('click', function () {
+      undoLastAction();
+    });
+    if (DEBUG_MODE) {
+      document.body.classList.add('debug-mode');
+      document.getElementById('btn-debug-lv-down').addEventListener('click', function () {
+        onDebugLevelButton(-1);
+      });
+      document.getElementById('btn-debug-lv-up').addEventListener('click', function () {
+        onDebugLevelButton(1);
+      });
+      syncDebugLvButtons();
+    }
+    document.getElementById('btn-end').addEventListener('click', function () {
+      if (phase === 'player' && !placing) runEnemyTurn();
+    });
+    document.getElementById('btn-reset').addEventListener('click', function () {
+      loadChapter(currentChapterIdx, true, true);
+    });
+    document.getElementById('btn-chapters').addEventListener('click', openChapterSelect);
+    document.getElementById('btn-res-chapters').addEventListener('click', function () {
+      document.getElementById('result-overlay').classList.remove('show');
+      openChapterSelect();
+    });
+    var seBtn = document.getElementById('btn-se');
+    function seLabel() { seBtn.textContent = '効果音 ' + (seOn ? 'ON' : 'OFF'); }
+    seLabel();
+    seBtn.addEventListener('click', function () {
+      seOn = !seOn; seLabel();
+      try { localStorage.setItem(SE_KEY, seOn ? 'on' : 'off'); } catch (e) {}
+      placeSound();
+    });
+    // First gesture unlocks/resumes the SE context (SE defaults to ON).
+    document.addEventListener('pointerdown', function () { audio(); }, true);
+    document.addEventListener('touchend', function () { audio(); }, { capture: true, passive: true });
+    document.addEventListener('keydown', function () { audio(); }, true);
+    document.getElementById('btn-full-reset').addEventListener('click', function () {
+      document.getElementById('confirm-overlay').classList.add('show');
+    });
+    document.getElementById('btn-confirm-cancel').addEventListener('click', function () {
+      document.getElementById('confirm-overlay').classList.remove('show');
+    });
+    document.getElementById('btn-sortie-back').addEventListener('click', openChapterSelect);
+    document.getElementById('tutorial-tip').addEventListener('click', hideTutorial);
+    document.getElementById('btn-confirm-reset').addEventListener('click', function () {
+      document.getElementById('confirm-overlay').classList.remove('show');
+      try { localStorage.removeItem(TUTORIAL_KEY); } catch (e) {}
+      startGame();
+      loadChapter(0, false, true);
+    });
+    document.getElementById('confirm-overlay').addEventListener('click', function (e) {
+      if (e.target === this) this.classList.remove('show');
+    });
+    document.getElementById('btn-close-chapters').addEventListener('click', function () {
+      document.getElementById('chapter-overlay').classList.remove('show');
+    });
+    document.getElementById('story-overlay').addEventListener('click', function (e) {
+      if (e.target && e.target.id === 'btn-story-skip') return;
+      advanceStory();
+    });
+    document.getElementById('btn-story-skip').addEventListener('click', function (e) {
+      e.stopPropagation();
+      finishStory();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (!storyState) return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        advanceStory();
+      } else if (e.key === 'Escape') {
+        finishStory();
+      }
+    });
+    document.getElementById('btn-retry').addEventListener('click', function () {
+      loadChapter(currentChapterIdx, true, true);
+    });
+    document.getElementById('btn-next').addEventListener('click', function () {
+      if (currentChapterIdx < CHAPTERS.length - 1) {
+        loadChapter(currentChapterIdx + 1, true, true);
+      }
+    });
+
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+    var resume = readResume();
+    var save = readSave();
+    if (resume) {
+      committedProgress = clonePlain(resume.committedProgress);
+      document.getElementById('btn-title-start').textContent = 'つづきから';
+      loadChapter(resume.chapter, true);
+      applyResumeState(resume);
+    } else if (save) {
+      committedProgress = save.progress;
+      document.getElementById('btn-title-start').textContent = 'つづきから';
+      loadChapter(save.chapter, true);
+    } else {
+      loadChapter(0, false);
+    }
+    if (TEST_MODE) runSelfTests();
+  }
+
+  // =====================================================================

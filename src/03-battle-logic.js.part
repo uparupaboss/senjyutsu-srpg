@@ -1,0 +1,1933 @@
+  // [3] BATTLE LOGIC — 戦闘ロジック
+  // Future files: src/battle/state.js, rules.js, combat.js, ai.js, save.js.
+  // =====================================================================
+
+  // Persistent player Lv, EXP & promotion roster across chapters
+  var playerProgress = {};
+  // Progress confirmed by clearing a chapter. Retry / reset / defeat return to this.
+  var committedProgress = null;
+  var SAVE_KEY = 'senjyutsu-srpg-save-v1';
+
+  function writeSave(chapterIdx) {
+    try {
+      window.localStorage.setItem(SAVE_KEY, JSON.stringify({ chapter: chapterIdx, progress: committedProgress }));
+    } catch (e) {}
+  }
+
+  function readSave() {
+    try {
+      var d = JSON.parse(window.localStorage.getItem(SAVE_KEY));
+      if (d && d.progress && d.chapter >= 0 && d.chapter < CHAPTERS.length) return d;
+    } catch (e) {}
+    return null;
+  }
+
+  function resetPlayerProgress() {
+    playerProgress = {
+      giant:   { lv: 1, exp: 0, promoted: false },
+      knight:  { lv: 1, exp: 0, promoted: false },
+      soldier: { lv: 1, exp: 0, promoted: false },
+      archer:  { lv: 1, exp: 0, promoted: false },
+      armor:   { lv: 1, exp: 0, promoted: false },
+      mage:    { lv: 1, exp: 0, promoted: false }
+    };
+  }
+
+  function savePlayerProgress() {
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.team === 'player') {
+        playerProgress[u.cls] = { lv: u.lv, exp: u.exp, promoted: !!u.promoted };
+      }
+    }
+  }
+
+  function applyPromotionStats(unit) {
+    if (!unit || !unit.promoted) return;
+    var cc = CLASS_CHANGES[unit.cls];
+    if (!cc) return;
+    unit.name = cc.name;
+    unit.icon = cc.icon;
+    if (unit.cls === 'knight') {
+      unit.moveBudget += 22;
+    } else if (unit.cls === 'archer') {
+      unit.atkR += 22;
+    } else if (unit.cls === 'armor') {
+      unit.def += 3;
+      unit.radius = 25;
+    } else if (unit.cls === 'mage') {
+      unit.atkR += 14;
+    }
+  }
+
+  function plateName(u) { return u.charName || u.name; }
+  function dispName(u) { return u.charName ? u.charName + '（' + u.name + '）' : u.name; }
+
+  function makeUnit(id, team, cls, x, y) {
+    var base = UNIT_BASE[cls];
+
+    var prog = (team === 'player' && playerProgress[cls]) ? playerProgress[cls] : { lv: 1, exp: 0, promoted: false };
+    var lv = prog.lv || 1;
+    var exp = prog.exp || 0;
+    var promoted = !!prog.promoted || (team === 'player' && lv >= 3 && !!CLASS_CHANGES[cls]);
+    var bonusLv = Math.max(0, lv - 1);
+
+    var isBoss = (cls === 'dragon' || cls === 'demon');
+    var maxHp = team === 'enemy'
+      ? (isBoss ? base.hp : Math.max(12, base.hp - 2))
+      : (base.hp + bonusLv * 3);
+    var atk = base.atk + (team === 'player' ? bonusLv * 2 : 0);
+    var def = base.def + (team === 'player' ? bonusLv * 1 : 0);
+
+    var unit = {
+      id: id,
+      team: team,
+      cls: cls,
+      icon: base.icon,
+      name: base.name,
+      charName: team === 'player' ? (PLAYER_NAMES[cls] || null) : null,
+      cost: base.cost,
+      radius: base.radius,
+      lv: lv,
+      exp: exp,
+      promoted: promoted,
+      hp: maxHp,
+      maxHp: maxHp,
+      atk: atk,
+      def: def,
+      moveBudget: base.moveBudget,
+      atkR: base.atkR,
+      x: x,
+      y: y,
+      acted: false,
+      moved: false,        // True once a drag-move is released; cannot move again this turn
+      moveOrigin: null,    // {x, y} position before the locked move
+      retreating: false,
+      skillUsed: false,     // character skill: once per chapter
+      guarding: false,      // ルグナー「かばう」active until the next player turn
+      buffAtk: 0,           // バルド「号令」ATK bonus until the next player turn
+      buffDef: 0,           // バルド「号令」DEF bonus until the next player turn
+      bossSkillUsed: false, // enemy general's unique skill: once per chapter
+      baseHealLeft: BASE_HEAL_MAX_USES // Reset to 1 per chapter
+    };
+
+    if (team === 'player' && unit.promoted) {
+      applyPromotionStats(unit);
+    }
+
+    return unit;
+  }
+
+  function makePlayerSquad() {
+    return [
+      makeUnit('p1', 'player', 'giant',   140, 560),
+      makeUnit('p2', 'player', 'knight',   62, 592),
+      makeUnit('p3', 'player', 'soldier', 246, 578),
+      makeUnit('p4', 'player', 'archer',  326, 596),
+      makeUnit('p5', 'player', 'mage',    195, 622),
+      makeUnit('p6', 'player', 'armor',    70, 525)
+    ];
+  }
+
+  // ==================== Battle state ====================
+  var currentChapterIdx = 0;
+  var terrains = [];
+  var bases = { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } };
+  var turn = 1;
+  var phase = 'player';       // 'player' | 'enemy' | 'ended'
+  var units = [];
+  var selected = null;
+  var rayCache = null;
+  var isDragging = false;
+  var dropState = 'idle';     // 'idle' | 'dropped'
+  var targetsInRange = [];
+  var lockedTarget = null;
+  var focusMap = {};
+  var enemyFocusMap = {};
+  var supportMap = {};
+  var collidedUnitIds = {};
+  var hitFlashIds = {};
+  var healingBaseTeam = null;
+  var lastEnemyTap = { id: null, time: 0 };
+  var popups = [];
+  var popupTimer = null;
+  var fxList = [];           // Active attack effects (visual only; state settles instantly)
+  var fxRaf = null;
+  var flashTimer = null;
+  var reduceMotion = false;
+  try {
+    var motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reduceMotion = !!motionMq.matches;
+    if (motionMq.addEventListener) motionMq.addEventListener('change', function (e) { reduceMotion = !!e.matches; });
+  } catch (e) {}
+  var lastLvMsg = null;
+  var aiTimers = [];
+  var undoStack = [];            // Snapshots taken before each player action this phase (for キャンセル)
+  var placing = false;           // Pre-battle placement phase: tap two allies to swap starting slots
+  var placeSel = null;           // Ally picked first during placement
+  var placeStart = {};           // id -> {x, y} slots when placement began (for 配置を戻す)
+  var pendingMoveSnapshot = null; // Snapshot captured at drag start, pushed only if the move locks
+  var battleActive = false;      // true only after sortie/placement confirms a battle
+  var resumeLoaded = false;      // a suspended battle is waiting behind the title
+  var sortie = [];               // player classes chosen for this battle
+
+  function clearAiTimers() {
+    for (var i = 0; i < aiTimers.length; i++) clearTimeout(aiTimers[i]);
+    aiTimers = [];
+  }
+
+  function scheduleAi(fn, ms) {
+    var id = setTimeout(function () {
+      var idx = aiTimers.indexOf(id);
+      if (idx !== -1) aiTimers.splice(idx, 1);
+      fn();
+    }, ms);
+    aiTimers.push(id);
+    return id;
+  }
+
+  // ==================== Cancel Previous Action (一つ前の行動をキャンセル) ====================
+  // A snapshot is taken before every committed player action (locked move,
+  // attack, focus attack, wait) during the player phase. Pressing キャンセル
+  // restores the state from before the most recent action. The stack is
+  // cleared when the enemy turn begins, so enemy actions cannot be undone.
+  function clonePlain(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function captureSnapshot(label) {
+    return {
+      label: label,
+      units: clonePlain(units),
+      turn: turn,
+      playerProgress: clonePlain(playerProgress),
+      lastLvMsg: lastLvMsg
+    };
+  }
+
+  function pushUndoSnapshot(snap) {
+    if (!snap) return;
+    undoStack.push(snap);
+    if (undoStack.length > 50) undoStack.shift();
+    updateCancelButton();
+  }
+
+  function pushUndo(label) {
+    pushUndoSnapshot(captureSnapshot(label));
+  }
+
+  function updateCancelButton() {
+    var btn = document.getElementById('btn-cancel');
+    if (!btn) return;
+    btn.disabled = (phase !== 'player' || isDragging || undoStack.length === 0);
+  }
+
+  function undoLastAction() {
+    if (phase !== 'player' || isDragging || undoStack.length === 0) return;
+    var snap = undoStack.pop();
+    clearAiTimers();
+    if (popupTimer) {
+      clearTimeout(popupTimer);
+      popupTimer = null;
+    }
+    popups = [];
+    hitFlashIds = {};
+    clearFx();
+    healingBaseTeam = null;
+    units = clonePlain(snap.units);
+    turn = snap.turn;
+    playerProgress = clonePlain(snap.playerProgress);
+    lastLvMsg = snap.lastLvMsg || null;
+    phase = 'player';
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    collidedUnitIds = {};
+    targetsInRange = [];
+    lockedTarget = null;
+    lastEnemyTap = { id: null, time: 0 };
+    document.getElementById('result-overlay').classList.remove('show');
+    updateAllMaps();
+    updateHeader();
+    updateInfoBar('<div class="hint">「' + snap.label + '」をキャンセルしました</div>');
+    render();
+    updateCancelButton();
+    saveResume();
+  }
+
+  function dist(x1, y1, x2, y2) {
+    var dx = x2 - x1;
+    var dy = y2 - y1;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // ==================== Mutual Support Aura (Strictly Capped at +30% ATK & +2 DEF) ====================
+  function getSupportInfo(unit) {
+    if (!unit) return { count: 0, rawCount: 0, isMax: false, atkMult: 1, atkPct: 0, defBonus: 0, links: [] };
+    return supportMap[unit.id] || { count: 0, rawCount: 0, isMax: false, atkMult: 1, atkPct: 0, defBonus: 0, links: [] };
+  }
+
+  function updateSupportMap() {
+    supportMap = {};
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.hp <= 0) continue;
+      var links = [];
+      for (var j = 0; j < units.length; j++) {
+        var ally = units[j];
+        if (!ally || ally.hp <= 0 || ally.id === u.id || ally.team !== u.team) continue;
+        if (dist(ally.x, ally.y, u.x, u.y) <= ally.atkR + u.radius * 0.55) {
+          links.push(ally);
+        }
+      }
+      var rawCount = links.length;
+      var cappedCount = Math.min(SUPPORT_MAX_STACKS, rawCount);
+      var atkBonus = Math.min(SUPPORT_ATK_CAP, cappedCount * SUPPORT_ATK_STEP);
+      var defBonus = Math.min(SUPPORT_DEF_CAP, cappedCount * SUPPORT_DEF_STEP);
+      supportMap[u.id] = {
+        count: cappedCount,
+        rawCount: rawCount,
+        isMax: rawCount >= SUPPORT_MAX_STACKS,
+        atkMult: 1 + atkBonus,
+        atkPct: Math.round(atkBonus * 100),
+        defBonus: defBonus,
+        links: links
+      };
+    }
+  }
+
+  function isThreatenedByEnemy(pl) {
+    for (var i = 0; i < units.length; i++) {
+      var en = units[i];
+      if (en.team !== 'enemy' || en.hp <= 0) continue;
+      if (dist(en.x, en.y, pl.x, pl.y) <= en.atkR + en.moveBudget * 0.75 + pl.radius * 0.55) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ==================== Recovery Bases (1 Heal Per Unit Per Chapter) ====================
+  function getOwnBase(unit) {
+    return unit.team === 'player' ? bases.player : bases.enemy;
+  }
+
+  function isOnOwnBase(unit) {
+    var b = getOwnBase(unit);
+    if (!b) return false;
+    return dist(unit.x, unit.y, b.x, b.y) <= BASE_HEAL_RADIUS;
+  }
+
+  // Supplies: each base shares one healing stock per chapter
+  var baseStock = { player: 3, enemy: 2 };
+
+  function syncBaseStock(team) {
+    units.forEach(function (u) { if (u.team === team) u.baseHealLeft = baseStock[team]; });
+  }
+
+  function applyBaseHealing(team) {
+    var b = team === 'player' ? bases.player : bases.enemy;
+    if (!b) return 0;
+    var pops = [];
+    var healedCount = 0;
+
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.team !== team || u.hp <= 0) continue;
+      if (u.baseHealLeft > 0 && dist(u.x, u.y, b.x, b.y) <= BASE_HEAL_RADIUS && u.hp < u.maxHp) {
+        var healAmt = Math.max(4, Math.round(u.maxHp * 0.25));
+        var actual = Math.min(healAmt, u.maxHp - u.hp);
+        u.hp += actual;
+        baseStock[team] = Math.max(0, baseStock[team] - 1);
+        syncBaseStock(team);
+        healedCount++;
+        pops.push({ x: u.x, y: u.y - u.radius - 18, text: '+' + actual + ' 回復(物資' + baseStock[team] + ')', color: '#4ade80', size: 14 });
+
+        // After spending its base heal, enemy clears retreat mode and fights to the finish
+        if (team === 'enemy' && baseStock.enemy === 0) {
+          units.forEach(function (e) { if (e.team === 'enemy') e.retreating = false; });
+        }
+      }
+    }
+
+    if (healedCount > 0) {
+      healingBaseTeam = team;
+      showPopups(pops, {}, 1150);
+    }
+    return healedCount;
+  }
+
+  function applySagePassiveHeal() {
+    var pops = [];
+    for (var i = 0; i < units.length; i++) {
+      var sage = units[i];
+      if (sage.team !== 'player' || sage.hp <= 0 || sage.cls !== 'mage' || !sage.promoted) continue;
+      for (var j = 0; j < units.length; j++) {
+        var ally = units[j];
+        if (ally.team !== 'player' || ally.hp <= 0 || ally.id === sage.id) continue;
+        if (ally.hp < ally.maxHp && dist(sage.x, sage.y, ally.x, ally.y) <= 78) {
+          var heal = Math.min(4, ally.maxHp - ally.hp);
+          ally.hp += heal;
+          pops.push({ x: ally.x, y: ally.y - ally.radius - 16, text: '+' + heal + ' 回復', color: '#4ade80', size: 14 });
+        }
+      }
+    }
+    if (pops.length) {
+      showPopups(pops, {}, 950);
+    }
+  }
+
+  // ==================== Experience, Level Up & Lv3 Class Change ====================
+  function awardExp(unit, amount, pops) {
+    if (!unit || unit.team !== 'player' || unit.hp <= 0) return false;
+    if (unit.lv >= MAX_LV) {
+      unit.exp = 0;
+      playerProgress[unit.cls] = { lv: unit.lv, exp: 0, promoted: !!unit.promoted };
+      return false;
+    }
+
+    unit.exp += amount;
+    var leveledUp = false;
+    var promotedNow = false;
+
+    while (unit.exp >= EXP_TO_LEVEL && unit.lv < MAX_LV) {
+      unit.exp -= EXP_TO_LEVEL;
+      unit.lv += 1;
+      unit.maxHp += 3;
+      unit.hp += 3;
+      unit.atk += 2;
+      unit.def += 1;
+      leveledUp = true;
+
+      if (unit.lv >= 3 && !unit.promoted && CLASS_CHANGES[unit.cls]) {
+        unit.promoted = true;
+        applyPromotionStats(unit);
+        promotedNow = true;
+      }
+    }
+
+    if (unit.lv >= MAX_LV) {
+      unit.exp = 0;
+    }
+
+    playerProgress[unit.cls] = { lv: unit.lv, exp: unit.exp, promoted: !!unit.promoted };
+
+    if (promotedNow) {
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 46, text: 'CLASS CHANGE!', color: '#fde047', size: 17 });
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 26, text: plateName(unit) + ' Lv' + unit.lv, color: '#fef08a', size: 14 });
+      lastLvMsg = dispName(unit) + 'へクラスチェンジ！(Lv' + unit.lv + ')';
+    } else if (leveledUp) {
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 38, text: 'LV UP! Lv' + unit.lv, color: '#ffe033', size: 17 });
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 20, text: '+HP3 +攻2 +守1', color: '#86efac', size: 12.5 });
+      lastLvMsg = dispName(unit) + ' LV UP! Lv' + unit.lv + ' (+HP3 +攻2 +守1)';
+    } else {
+      pops.push({ x: unit.x, y: unit.y - unit.radius - 22, text: '+' + amount + ' EXP', color: '#7dd3fc', size: 13 });
+    }
+    return leveledUp;
+  }
+
+  // ==================== Terrain Lookup ====================
+  // Shapes: circle {x,y,r} / ellipse {x,y,rx,ry} (x,y = center) and
+  // rectangle {rect:true, x,y,w,h} (x,y = top-left). Later entries win,
+  // so a bridge (plain rect) listed after a river overrides the water.
+  function terrainContains(t, x, y) {
+    if (t.rect) return x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h;
+    if (t.rx && t.ry) {
+      var nx = (x - t.x) / t.rx;
+      var ny = (y - t.y) / t.ry;
+      return nx * nx + ny * ny <= 1;
+    }
+    return dist(x, y, t.x, t.y) <= t.r;
+  }
+
+  function getTerrainAt(x, y) {
+    for (var r = terrains.length - 1; r >= 0; r--) {
+      var rt = terrains[r];
+      if (rt.type === 'rock' && terrainContains(rt, x, y)) return 'rock';
+    }
+    for (var i = terrains.length - 1; i >= 0; i--) {
+      if (terrainContains(terrains[i], x, y)) return terrains[i].type;
+    }
+    return 'plain';
+  }
+
+  function getTerrainMeta(x, y) {
+    var tType = getTerrainAt(x, y);
+    return { type: tType, meta: TERRAIN_META[tType] || TERRAIN_META.plain };
+  }
+
+  function getTerrainDef(x, y) {
+    return getTerrainMeta(x, y).meta.def;
+  }
+
+  // ==================== Unit-Based Advantage / Weakness + Capped Support Buffs ====================
+  function isEffective(atk, def) {
+    if (!atk || !def) return false;
+    if (atk.cls === 'mage' && (def.cls === 'armor' || def.cls === 'giant' || def.cls === 'demon')) return true;
+    if (atk.cls === 'archer' && def.cls === 'dragon') return true;
+    if (atk.cls === 'armor' && def.cls === 'knight') return true;
+    if (atk.cls === 'knight' && (def.cls === 'mage' || def.cls === 'archer')) return true;
+    return false;
+  }
+
+  function calcDamage(atk, def) {
+    var eff = isEffective(atk, def);
+    var atkSup = getSupportInfo(atk);
+    var defSup = getSupportInfo(def);
+
+    var buffedAtk = Math.round((atk.atk + (atk.buffAtk || 0)) * atkSup.atkMult);
+    var terrainDef = getTerrainDef(def.x, def.y);
+    var effectiveDef = (atk.cls === 'mage') ? 0 : (def.def + (def.buffDef || 0) + terrainDef + defSup.defBonus);
+    var base = Math.max(1, buffedAtk - effectiveDef);
+    var mult = (atk.cls === 'archer' && atk.promoted) ? 1.8 : 1.5;
+    var total = eff ? Math.round(base * mult) : base;
+    return { dmg: Math.max(1, total), effective: eff };
+  }
+
+  // ==================== Zone of Control (flyers ignore it) ====================
+  var ZOC_MARGIN = 18;
+  function entersZoc(unit, ox, oy, x, y) {
+    if (unit.cls === 'dragon') return false;
+    return units.some(function (e) {
+      if (e.team === unit.team || e.hp <= 0) return false;
+      var d = dist(x, y, e.x, e.y);
+      // moving away from an enemy you already touch stays allowed
+      return d <= unit.radius + e.radius + ZOC_MARGIN && d < dist(ox, oy, e.x, e.y);
+    });
+  }
+
+  // Centre distance at which a mover is stopped by a holder's ZOC.
+  function zocStopDist(mover, holder) {
+    return mover.radius + holder.radius + ZOC_MARGIN;
+  }
+
+  // Radius of a player unit's blockade footprint, measured against a
+  // standard enemy (radius 21). Large enemies (radius 30) are stopped
+  // 9px farther out, so this guide never overstates the seal.
+  function blockadeRadius(u) {
+    return 21 + u.radius + ZOC_MARGIN;
+  }
+
+  // ==================== Cached 36-Direction Raycast ====================
+  function computeRayCache(unit, ox, oy) {
+    var profile = COST_PROFILES[unit.cls];
+    var isHero = (unit.cls === 'soldier' && unit.promoted);
+    var radii = new Float32Array(RAY_COUNT);
+    var pts = new Array(RAY_COUNT);
+    var pad = unit.radius * 0.78;
+
+    for (var i = 0; i < RAY_COUNT; i++) {
+      var angle = (i * Math.PI * 2) / RAY_COUNT;
+      var cos = Math.cos(angle);
+      var sin = Math.sin(angle);
+      var budget = unit.moveBudget;
+      var r = 0;
+
+      while (budget > 0) {
+        var nextR = r + RAY_STEP;
+        var nx = ox + cos * nextR;
+        var ny = oy + sin * nextR;
+        if (nx < pad || nx > FW - pad || ny < pad || ny > FH - pad) break;
+        var tType = getTerrainAt(nx, ny);
+        var mult = profile[tType];
+        if (mult >= 999) break;
+        if (isHero) mult = 1.0;
+        budget -= RAY_STEP * mult;
+        r = nextR;
+        if (entersZoc(unit, ox, oy, nx, ny)) break; // stop on entering an enemy's zone
+      }
+
+      radii[i] = r;
+      pts[i] = { x: ox + cos * r, y: oy + sin * r };
+    }
+
+    return { ox: ox, oy: oy, radii: radii, pts: pts };
+  }
+
+  function getInterpolatedMaxRadius(angle, cache) {
+    var twoPi = Math.PI * 2;
+    var norm = ((angle % twoPi) + twoPi) % twoPi;
+    var fIdx = (norm / twoPi) * RAY_COUNT;
+    var i0 = Math.floor(fIdx) % RAY_COUNT;
+    var i1 = (i0 + 1) % RAY_COUNT;
+    var frac = fIdx - Math.floor(fIdx);
+    return cache.radii[i0] * (1 - frac) + cache.radii[i1] * frac;
+  }
+
+  function clampToRayCache(px, py, cache) {
+    var dx = px - cache.ox;
+    var dy = py - cache.oy;
+    var d = Math.sqrt(dx * dx + dy * dy);
+    if (d < 0.001) return { x: cache.ox, y: cache.oy };
+
+    var angle = Math.atan2(dy, dx);
+    var maxR = getInterpolatedMaxRadius(angle, cache);
+    if (d <= maxR) return { x: px, y: py };
+    return {
+      x: cache.ox + (dx / d) * maxR,
+      y: cache.oy + (dy / d) * maxR
+    };
+  }
+
+  // ==================== Per-Unit Collision Resolution ====================
+  function minSep(u1, u2) {
+    return u1.radius + u2.radius + 2;
+  }
+
+  function isOverlappingAny(x, y, movingUnit) {
+    for (var i = 0; i < units.length; i++) {
+      var other = units[i];
+      if (!other || other.hp <= 0 || other.id === movingUnit.id) continue;
+      if (dist(x, y, other.x, other.y) < minSep(movingUnit, other) - 0.5) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveCollision(x, y, movingUnit, clampFn) {
+    var rx = x;
+    var ry = y;
+    var bumpedIds = {};
+    var hadBump = false;
+    var pad = movingUnit.radius * 0.78;
+    var isFlying = (movingUnit.cls === 'dragon');
+
+    for (var iter = 0; iter < 5; iter++) {
+      var adjusted = false;
+
+      for (var i = 0; i < units.length; i++) {
+        var other = units[i];
+        if (!other || other.hp <= 0 || other.id === movingUnit.id) continue;
+
+        var dx = rx - other.x;
+        var dy = ry - other.y;
+        var d = Math.sqrt(dx * dx + dy * dy);
+        var req = minSep(movingUnit, other);
+
+        if (d < req) {
+          hadBump = true;
+          bumpedIds[other.id] = true;
+          adjusted = true;
+
+          var nx, ny;
+          if (d < 0.001) {
+            var fb = (i * 1.618 + 0.5) * Math.PI;
+            nx = Math.cos(fb);
+            ny = Math.sin(fb);
+            d = 0;
+          } else {
+            nx = dx / d;
+            ny = dy / d;
+          }
+
+          var push = req - d;
+          rx += nx * push;
+          ry += ny * push;
+        }
+      }
+
+      if (clampFn) {
+        var c = clampFn(rx, ry);
+        rx = c.x;
+        ry = c.y;
+      }
+      if (rx < pad) rx = pad;
+      if (rx > FW - pad) rx = FW - pad;
+      if (ry < pad) ry = pad;
+      if (ry > FH - pad) ry = FH - pad;
+
+      if (!isFlying && getTerrainAt(rx, ry) === 'rock') {
+        for (var a = 0; a < 8; a++) {
+          var ang = (a * Math.PI * 2) / 8;
+          var tx = rx + Math.cos(ang) * 18;
+          var ty = ry + Math.sin(ang) * 18;
+          if (clampFn) {
+            var tc = clampFn(tx, ty);
+            tx = tc.x;
+            ty = tc.y;
+          }
+          if (getTerrainAt(tx, ty) !== 'rock' && !isOverlappingAny(tx, ty, movingUnit)) {
+            rx = tx;
+            ry = ty;
+            break;
+          }
+        }
+      }
+
+      if (!adjusted) break;
+    }
+
+    var blocked = isOverlappingAny(rx, ry, movingUnit) || (!isFlying && getTerrainAt(rx, ry) === 'rock');
+    return { x: rx, y: ry, collided: hadBump, bumpedIds: bumpedIds, blocked: blocked };
+  }
+
+  // ==================== Range & Focus Maps ====================
+  function isInAttackCircle(attacker, target) {
+    return dist(attacker.x, attacker.y, target.x, target.y) <= attacker.atkR + target.radius * 0.55;
+  }
+
+  function findTargetsInRange(unit) {
+    if (!unit || unit.team !== 'player' || unit.acted) return [];
+    var list = [];
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.team === 'enemy' && u.hp > 0 && isInAttackCircle(unit, u)) {
+        list.push(u);
+      }
+    }
+    return list;
+  }
+
+  function updateFocusMap() {
+    focusMap = {};
+    for (var i = 0; i < units.length; i++) {
+      var en = units[i];
+      if (en.team !== 'enemy' || en.hp <= 0) continue;
+      var attackers = [];
+      for (var j = 0; j < units.length; j++) {
+        var pl = units[j];
+        if (pl.team === 'player' && !pl.acted && pl.hp > 0 && isInAttackCircle(pl, en)) {
+          attackers.push(pl);
+        }
+      }
+      focusMap[en.id] = attackers;
+    }
+  }
+
+  function updateEnemyFocusMap() {
+    enemyFocusMap = {};
+    for (var i = 0; i < units.length; i++) {
+      var pl = units[i];
+      if (pl.team !== 'player' || pl.hp <= 0) continue;
+      var attackers = [];
+      for (var j = 0; j < units.length; j++) {
+        var en = units[j];
+        if (en.team === 'enemy' && !en.acted && !en.retreating && en.hp > 0 && isInAttackCircle(en, pl)) {
+          attackers.push(en);
+        }
+      }
+      enemyFocusMap[pl.id] = attackers;
+    }
+  }
+
+  function updateAllMaps() {
+    updateSupportMap();
+    updateFocusMap();
+    updateEnemyFocusMap();
+  }
+
+  function hasAnyFocusTarget() {
+    for (var id in focusMap) {
+      if (Object.prototype.hasOwnProperty.call(focusMap, id) && focusMap[id].length >= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ==================== Blockade line (封鎖線) ====================
+  // The player's own ZOC, drawn as a formation: each ally's stop-circle
+  // (blockadeRadius) plus links where circles overlap each other, reach
+  // water/rock, or reach the field edge. A linked chain across a bridge
+  // mouth or the gap between lakes reads as "the enemy stops here".
+  // Water is costly ground, not a wall, so a water link means the enemy
+  // must either stop at the line or wade slowly around it -- the intent
+  // arrows show which. Shown while dragging an ally (forming the line),
+  // while an ally is selected, and while an enemy threat view is open
+  // (checking whether the line holds); hidden otherwise.
+  function blockadeLinks() {
+    var players = units.filter(function (u) { return u.team === 'player' && u.hp > 0; });
+    var nodes = players.map(function (u) { return { u: u, r: blockadeRadius(u), linked: false }; });
+    var pairs = [], barriers = [], edges = [];
+    var i, j;
+    for (i = 0; i < nodes.length; i++) {
+      for (j = i + 1; j < nodes.length; j++) {
+        var a = nodes[i], b = nodes[j];
+        var d = dist(a.u.x, a.u.y, b.u.x, b.u.y);
+        if (d > a.r + b.r) continue;
+        a.linked = b.linked = true;
+        // Circle intersection points (the pinch points of the seal);
+        // fall back to the midpoint when one circle contains the other.
+        var pts = [];
+        if (d > Math.abs(a.r - b.r) && d > 0.001) {
+          var along = (d * d + a.r * a.r - b.r * b.r) / (2 * d);
+          var h = Math.sqrt(Math.max(0, a.r * a.r - along * along));
+          var mx = a.u.x + (b.u.x - a.u.x) * along / d;
+          var my = a.u.y + (b.u.y - a.u.y) * along / d;
+          var px = -(b.u.y - a.u.y) / d, py = (b.u.x - a.u.x) / d;
+          pts.push({ x: mx + px * h, y: my + py * h });
+          pts.push({ x: mx - px * h, y: my - py * h });
+        } else {
+          pts.push({ x: (a.u.x + b.u.x) / 2, y: (a.u.y + b.u.y) / 2 });
+        }
+        pairs.push({ a: a, b: b, pts: pts });
+      }
+    }
+    // Barrier shapes: water and rock. A water rectangle under bridges is
+    // split into the segments the bridges do not cover, so an ally on a
+    // bridge links to the water on both sides of the deck.
+    var bridges = terrains.filter(function (s) { return s.bridge && s.rect; });
+    var shapes = [];
+    terrains.forEach(function (s) {
+      if (s.type !== 'water' && s.type !== 'rock') return;
+      if (s.rect) {
+        var cuts = [[s.x, s.x + s.w]];
+        bridges.forEach(function (br) {
+          if (br.y > s.y + s.h || br.y + br.h < s.y) return;
+          var next = [];
+          cuts.forEach(function (seg) {
+            if (br.x > seg[0]) next.push([seg[0], Math.min(seg[1], br.x)]);
+            if (br.x + br.w < seg[1]) next.push([Math.max(seg[0], br.x + br.w), seg[1]]);
+          });
+          cuts = next;
+        });
+        cuts.forEach(function (seg) {
+          if (seg[1] - seg[0] > 2) shapes.push({ type: s.type, rect: true, x: seg[0], y: s.y, w: seg[1] - seg[0], h: s.h });
+        });
+      } else {
+        shapes.push(s);
+      }
+    });
+    nodes.forEach(function (nd) {
+      var u = nd.u;
+      shapes.forEach(function (s) {
+        var cx = null, cy = null, gap = null;
+        if (s.rect) {
+          if (u.x >= s.x && u.x <= s.x + s.w && u.y >= s.y && u.y <= s.y + s.h) return; // standing in it
+          cx = Math.max(s.x, Math.min(s.x + s.w, u.x));
+          cy = Math.max(s.y, Math.min(s.y + s.h, u.y));
+          gap = dist(u.x, u.y, cx, cy);
+        } else if (s.rx && s.ry) {
+          var nx = (u.x - s.x) / s.rx, ny = (u.y - s.y) / s.ry;
+          if (nx * nx + ny * ny <= 1) return;
+          gap = 1e9;
+          for (var k = 0; k < 36; k++) {
+            var ang = k * Math.PI / 18;
+            var ex = s.x + Math.cos(ang) * s.rx, ey = s.y + Math.sin(ang) * s.ry;
+            var dd = dist(u.x, u.y, ex, ey);
+            if (dd < gap) { gap = dd; cx = ex; cy = ey; }
+          }
+        } else if (s.r) {
+          var dc = dist(u.x, u.y, s.x, s.y);
+          if (dc <= s.r) return;
+          gap = dc - s.r;
+          cx = s.x + (u.x - s.x) / dc * s.r;
+          cy = s.y + (u.y - s.y) / dc * s.r;
+        }
+        if (gap !== null && gap <= nd.r) {
+          nd.linked = true;
+          barriers.push({ node: nd, x: cx, y: cy, type: s.type });
+        }
+      });
+      if (u.x - nd.r <= 0) { nd.linked = true; edges.push({ node: nd, x: 0, y: u.y }); }
+      if (u.x + nd.r >= FW) { nd.linked = true; edges.push({ node: nd, x: FW, y: u.y }); }
+      if (u.y - nd.r <= 0) { nd.linked = true; edges.push({ node: nd, x: u.x, y: 0 }); }
+      if (u.y + nd.r >= FH) { nd.linked = true; edges.push({ node: nd, x: u.x, y: FH }); }
+    });
+    return { nodes: nodes, pairs: pairs, barriers: barriers, edges: edges,
+             hasLink: pairs.length + barriers.length + edges.length > 0 };
+  }
+
+  // ==================== Combat & Focus Attacks ====================
+  function getLogicalPoint(evt) {
+    var rect = canvas.getBoundingClientRect();
+    return {
+      x: (evt.clientX - rect.left) * (FW / rect.width),
+      y: (evt.clientY - rect.top) * (FH / rect.height)
+    };
+  }
+
+  function findUnitAt(x, y) {
+    for (var i = units.length - 1; i >= 0; i--) {
+      var u = units[i];
+      if (u.hp > 0 && dist(x, y, u.x, u.y) <= u.radius + 10) return u;
+    }
+    return null;
+  }
+
+  // Would this enemy retreat if it acted now? Pure (no mutation), so the
+  // intent prediction can ask without changing state. Hysteresis: starts
+  // at RETREAT_HP_RATIO, stops above REENGAGE_HP_RATIO, and only while
+  // its base still has supplies -- once spent, it fights to the finish.
+  function isRetreatingNow(u) {
+    if (!u || u.team !== 'enemy' || u.hp <= 0) return false;
+    if (u.baseHealLeft <= 0) return false;
+    var ratio = u.hp / u.maxHp;
+    if (ratio <= RETREAT_HP_RATIO) return true;
+    if (ratio > REENGAGE_HP_RATIO) return false;
+    return !!u.retreating;
+  }
+
+  function updateEnemyRetreatFlag(u) {
+    if (!u || u.team !== 'enemy' || u.hp <= 0) return;
+    u.retreating = isRetreatingNow(u);
+  }
+
+  function performAttack(atk, def, snipe) {
+    attackSound(atk.cls);
+    var res = calcDamage(atk, def);
+    def.hp = Math.max(0, def.hp - res.dmg);
+    var defeated = def.hp <= 0;
+    var hitMs = fxHitMs(atk.cls);
+    addAttackFx(atk, def, { effective: res.effective, defeated: defeated });
+    hitSound(defeated ? 'defeat' : (res.effective ? 'effective' : 'normal'), hitMs / 1000);
+    var flashes = {};
+    flashes[def.id] = true;
+
+    var pops = [];
+    if (res.effective) {
+      pops.push({ x: def.x, y: def.y - def.radius - 22, text: '特効!', color: '#ffe033', size: 17, delay: hitMs });
+    }
+    pops.push({ x: def.x, y: def.y - 14, text: '-' + res.dmg, color: res.effective ? '#ffdd55' : '#ffffff', size: 22, delay: hitMs });
+
+    var countered = false;
+    if (!snipe && !defeated && isInAttackCircle(def, atk)) {
+      countered = true;
+      var cRes = calcDamage(def, atk);
+      atk.hp = Math.max(0, atk.hp - cRes.dmg);
+      var atkDefeated = atk.hp <= 0;
+      // Counterattack plays as its own beat right after the first blow.
+      var counterDelay = reduceMotion ? 240 : 520;
+      var cHitMs = counterDelay + fxHitMs(def.cls);
+      addAttackFx(def, atk, { delay: counterDelay, effective: cRes.effective, defeated: atkDefeated });
+      setTimeout(function () { attackSound(def.cls); }, counterDelay);
+      hitSound(atkDefeated ? 'defeat' : (cRes.effective ? 'effective' : 'normal'), cHitMs / 1000);
+      pops.push({ x: atk.x, y: atk.y - 18, text: '-' + cRes.dmg, color: '#ff8a8a', size: 19, delay: cHitMs });
+    }
+
+    updateEnemyRetreatFlag(def);
+    updateEnemyRetreatFlag(atk);
+
+    atk.acted = true;
+
+    if (atk.team === 'player' && atk.hp > 0) {
+      var popsBefore = pops.length;
+      awardExp(atk, defeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = hitMs + 160;
+    }
+
+    if (defeated && atk.team === 'player' && atk.cls === 'knight' && !atk.skillUsed && atk.hp > 0) {
+      useSkill(atk);
+      atk.acted = false; atk.moved = false; atk.moveOrigin = null;
+      pops.push({ x: atk.x, y: atk.y - atk.radius - 56, text: '再行動!', color: '#7dd3fc', size: 17, delay: hitMs });
+    }
+
+    units = units.filter(function (u) { return u.hp > 0; });
+    showPopups(pops, flashes, countered ? 1650 : 1250);
+  }
+
+  // Focus attacks draw one counter from the nearest participant within the target's reach.
+  function focusCounterUnit(target, participants) {
+    var best = null, bd = 1e9;
+    participants.forEach(function (a) {
+      var d = dist(a.x, a.y, target.x, target.y);
+      if (isInAttackCircle(target, a) && d < bd) { bd = d; best = a; }
+    });
+    return best;
+  }
+
+  function focusCounter(target, participants, delay, pops) {
+    var a = focusCounterUnit(target, participants);
+    if (target.hp <= 0 || !a) return;
+    var res = calcDamage(target, a);
+    a.hp = Math.max(0, a.hp - res.dmg);
+    var at = delay + 300;
+    addAttackFx(target, a, { delay: at, effective: res.effective, defeated: a.hp <= 0 });
+    setTimeout(function () { attackSound(target.cls); }, at);
+    hitSound(a.hp <= 0 ? 'defeat' : (res.effective ? 'effective' : 'normal'), (at + fxHitMs(target.cls)) / 1000);
+    pops.push({ x: a.x, y: a.y - 18, text: '反撃 -' + res.dmg, color: '#ff8a8a', size: 19, delay: at + fxHitMs(target.cls) });
+    updateEnemyRetreatFlag(a);
+  }
+
+  function performFocusAttack(enemy, participants) {
+    var count = participants.length;
+    var baseSum = 0;
+    var anyEff = false;
+    var flashes = {};
+    flashes[enemy.id] = true;
+
+    for (var i = 0; i < count; i++) {
+      var r = calcDamage(participants[i], enemy);
+      baseSum += r.dmg;
+      if (r.effective) anyEff = true;
+      participants[i].acted = true;
+    }
+
+    var synergy = 1 + 0.25 * (count - 1);
+    var totalDmg = Math.round(baseSum * synergy);
+    enemy.hp = Math.max(0, enemy.hp - totalDmg);
+    var defeated = enemy.hp <= 0;
+
+    // Participants strike in turn, 110ms apart, sound and effect together;
+    // the final blow carries the defeat / effective emphasis.
+    participants.forEach(function (a, i) {
+      setTimeout(function () { attackSound(a.cls); }, i * 110);
+      var last = i === count - 1;
+      addAttackFx(a, enemy, {
+        delay: i * 110,
+        effective: last && anyEff,
+        defeated: last && defeated
+      });
+      hitSound(last && defeated ? 'defeat' : (last && anyEff ? 'effective' : 'normal'),
+        (i * 110 + fxHitMs(a.cls)) / 1000, last ? 1 : 0.55);
+    });
+    var lastHitMs = (count - 1) * 110 + fxHitMs(participants[count - 1].cls);
+
+    updateEnemyRetreatFlag(enemy);
+
+    var pops = [
+      { x: enemy.x, y: enemy.y - enemy.radius - 28, text: (anyEff ? '特効! ' : '') + '集中攻撃! ×' + count, color: '#ffe033', size: 18, delay: lastHitMs },
+      { x: enemy.x, y: enemy.y - 12, text: '-' + totalDmg, color: '#ff5f5f', size: 26, delay: lastHitMs }
+    ];
+
+    focusCounter(enemy, participants, lastHitMs, pops);
+
+    var popsBefore = pops.length;
+    for (var j = 0; j < count; j++) {
+      awardExp(participants[j], EXP_FOCUS, pops);
+    }
+    for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = lastHitMs + 160;
+
+    units = units.filter(function (u) { return u.hp > 0; });
+    showPopups(pops, flashes, 2000 + count * 110);
+  }
+
+  function performEnemyFocusAttack(playerTarget, participants) {
+    var count = participants.length;
+    var baseSum = 0;
+    var anyEff = false;
+    var flashes = {};
+    flashes[playerTarget.id] = true;
+
+    for (var i = 0; i < count; i++) {
+      var r = calcDamage(participants[i], playerTarget);
+      baseSum += r.dmg;
+      if (r.effective) anyEff = true;
+      participants[i].acted = true;
+    }
+
+    var synergy = 1 + 0.25 * (count - 1);
+    var totalDmg = Math.round(baseSum * synergy);
+    playerTarget.hp = Math.max(0, playerTarget.hp - totalDmg);
+    var defeated = playerTarget.hp <= 0;
+
+    participants.forEach(function (a, i) {
+      setTimeout(function () { attackSound(a.cls); }, i * 110);
+      var last = i === count - 1;
+      addAttackFx(a, playerTarget, {
+        delay: i * 110,
+        effective: last && anyEff,
+        defeated: last && defeated
+      });
+      hitSound(last && defeated ? 'defeat' : (last && anyEff ? 'effective' : 'normal'),
+        (i * 110 + fxHitMs(a.cls)) / 1000, last ? 1 : 0.55);
+    });
+    var lastHitMs = (count - 1) * 110 + fxHitMs(participants[count - 1].cls);
+
+    var pops = [
+      { x: playerTarget.x, y: playerTarget.y - playerTarget.radius - 28, text: (anyEff ? '弱点! ' : '') + '敵集中攻撃! ×' + count, color: '#ff6b4a', size: 18, delay: lastHitMs },
+      { x: playerTarget.x, y: playerTarget.y - 12, text: '-' + totalDmg, color: '#ff3b3b', size: 26, delay: lastHitMs }
+    ];
+
+    focusCounter(playerTarget, participants, lastHitMs, pops);
+
+    units = units.filter(function (u) { return u.hp > 0; });
+    showPopups(pops, flashes, 1900 + count * 110);
+  }
+
+  // ==================== Victory / Defeat ====================
+  function isGoalReached() {
+    var g = CHAPTERS[currentChapterIdx].goal;
+    if (g.type === 'break') {
+      return units.some(function (u) {
+        return u.team === 'player' && u.hp > 0 && dist(u.x, u.y, bases.enemy.x, bases.enemy.y) <= BASE_HEAL_RADIUS;
+      });
+    }
+    if (g.type === 'defend') return turn > g.turns;
+    if (g.type === 'boss') {
+      return !units.some(function (u) { return u.team === 'enemy' && u.cls === g.cls && u.hp > 0; });
+    }
+    return false;
+  }
+
+  function isBaseBreached() {
+    return CHAPTERS[currentChapterIdx].goal.type === 'defend' && units.some(function (u) {
+      return u.team === 'enemy' && u.hp > 0 && dist(u.x, u.y, bases.player.x, bases.player.y) <= BASE_HEAL_RADIUS;
+    });
+  }
+
+  function checkVictoryOrDefeat() {
+    if (phase === 'ended') return true;
+    var breached = isBaseBreached();
+    var playersLeft = units.some(function (u) { return u.team === 'player' && u.hp > 0; });
+    var enemiesLeft = units.some(function (u) { return u.team === 'enemy' && u.hp > 0; });
+    var nextBtn = document.getElementById('btn-next');
+
+    if (playersLeft && !breached && (!enemiesLeft || isGoalReached())) {
+      savePlayerProgress();
+      var stars = settleBattle();
+      committedProgress = JSON.parse(JSON.stringify(playerProgress));
+      writeSave(Math.min(currentChapterIdx + 1, CHAPTERS.length - 1));
+      battleActive = false;
+      resumeLoaded = false;
+      clearResume();
+      phase = 'ended';
+      clearAiTimers();
+      updateHeader();
+      var isFinal = (currentChapterIdx === CHAPTERS.length - 1);
+      var clearedTitle = CHAPTERS[currentChapterIdx].title;
+      var clearedTurn = turn;
+      var clearedIdx = currentChapterIdx;
+      // Let the finishing blow's effect play before covering the field;
+      // the result itself is already settled above.
+      var fxWait = Math.min(850, Math.max(0, fxRemainingMs() + 60));
+      setTimeout(function () {
+        if (phase !== 'ended' || currentChapterIdx !== clearedIdx) return;
+        showClearStory();
+      }, fxWait);
+      function showClearStory() {
+      // Post-battle dialogue first; the clear / ending screen follows it.
+      showStory(clearedTitle, null, CHAPTERS[clearedIdx].talkAfter, function () {
+        document.getElementById('result-title').textContent = isFinal ? '全章クリア！' : '章クリア！';
+        document.getElementById('result-title').style.color = '#ffe066';
+        document.getElementById('result-desc').textContent = isFinal
+          ? '大将ジャルクを撃破しました！\n全章クリア！おめでとう！（ターン ' + clearedTurn + '）'
+          : clearedTitle + ' を突破！（ターン ' + clearedTurn + '）\nLv・EXPは次の章へ引き継がれます。';
+        document.getElementById('result-desc').textContent += '\n評価 ' + stars;
+        nextBtn.style.display = isFinal ? 'none' : 'block';
+        document.getElementById('result-overlay').classList.add('show');
+        setBgmScene(isFinal ? 'ending' : 'field');
+      });
+      }
+      return true;
+    }
+    if (!playersLeft || breached) {
+      battleActive = false;
+      resumeLoaded = false;
+      clearResume();
+      phase = 'ended';
+      clearAiTimers();
+      updateHeader();
+      var defeatIdx = currentChapterIdx;
+      var defeatWait = Math.min(850, Math.max(0, fxRemainingMs() + 60));
+      setTimeout(function () {
+        if (phase !== 'ended' || currentChapterIdx !== defeatIdx) return;
+        document.getElementById('result-title').textContent = '敗北…';
+        document.getElementById('result-title').style.color = '#ff7b7b';
+        document.getElementById('result-desc').textContent = breached ? '自軍拠点に敵が侵入しました。\n敵の進路をふさいで守りましょう。' : '味方部隊が全滅しました。\n隊列と連携バフを意識して再挑戦しましょう。';
+        nextBtn.style.display = 'none';
+        document.getElementById('result-overlay').classList.add('show');
+        setBgmScene('defeat');
+      }, defeatWait);
+      return true;
+    }
+    return false;
+  }
+
+  // ==================== Enemy Turn AI (Hunt the Isolated + Limited Retreat + Focus) ====================
+  function sampleCandidatePositions(en, cache) {
+    var candidates = [{ x: cache.ox, y: cache.oy }];
+    var clampFn = function (px, py) { return clampToRayCache(px, py, cache); };
+
+    for (var i = 0; i < RAY_COUNT; i += 3) {
+      var angle = (i * Math.PI * 2) / RAY_COUNT;
+      var rMax = cache.radii[i];
+      if (rMax < 12) continue;
+      var cos = Math.cos(angle);
+      var sin = Math.sin(angle);
+
+      var p1 = resolveCollision(cache.ox + cos * (rMax * 0.55), cache.oy + sin * (rMax * 0.55), en, clampFn);
+      if (!p1.blocked) candidates.push({ x: p1.x, y: p1.y });
+
+      var p2 = resolveCollision(cache.ox + cos * (rMax * 0.95), cache.oy + sin * (rMax * 0.95), en, clampFn);
+      if (!p2.blocked) candidates.push({ x: p2.x, y: p2.y });
+    }
+    return candidates;
+  }
+
+  function getIsolationScoreAdjustment(targetPlayer) {
+    var sup = getSupportInfo(targetPlayer);
+    if (sup.rawCount === 0) return 450;
+    if (sup.rawCount === 1) return 0;
+    return -180 * (sup.rawCount - 1);
+  }
+
+  // ==================== Enemy intent evaluation (shared AI core) ====================
+  // One enemy's decision from the current board, using exactly the
+  // scoring the enemy turn applies: focus-attack participation first,
+  // then retreat-to-heal, then the offensive hunt (isolated targets,
+  // effective matchups, focus coordination, and -- in defend chapters --
+  // running for the player base). processEnemyStep executes this; the
+  // intent arrows and the tapped-enemy info row display it. It is a
+  // prediction from the current formation: enemies act in sequence, so
+  // earlier enemy moves can change a later enemy's choice.
+  // unactedEnemies defaults to every living unacted enemy (the player-
+  // phase view); the enemy turn passes its remaining queue.
+  function evaluateEnemyIntent(en, unactedEnemies) {
+    if (!en || en.team !== 'enemy' || en.hp <= 0) return null;
+    var players = units.filter(function (u) { return u.team === 'player' && u.hp > 0; });
+    if (!players.length) return null;
+    if (!unactedEnemies) {
+      unactedEnemies = units.filter(function (u) { return u.team === 'enemy' && !u.acted && u.hp > 0; });
+    }
+    var defend = CHAPTERS[currentChapterIdx].goal.type === 'defend';
+
+    // Focus attack: the AI opens with the best-scoring focus group, so an
+    // enemy already in range of a focusable ally is predicted to join it.
+    var bestFocus = null, bestFocusScore = -1e9;
+    players.forEach(function (pl) {
+      var attackers = unactedEnemies.filter(function (a) {
+        return !isRetreatingNow(a) && isInAttackCircle(a, pl);
+      });
+      if (attackers.length >= 2 && attackers.indexOf(en) !== -1) {
+        var fScore = attackers.length * 400 + getIsolationScoreAdjustment(pl);
+        if (fScore > bestFocusScore) {
+          bestFocusScore = fScore;
+          bestFocus = { target: pl, count: attackers.length };
+        }
+      }
+    });
+    if (bestFocus) {
+      return { kind: 'focus', x: en.x, y: en.y, target: bestFocus.target,
+               focusCount: bestFocus.count, canHit: true, breach: false,
+               stoppedBy: [], cache: null };
+    }
+
+    var cache = computeRayCache(en, en.x, en.y);
+    var candidates = sampleCandidatePositions(en, cache);
+
+    // Retreat to the enemy base to heal (only while supplies remain).
+    if (isRetreatingNow(en) && en.baseHealLeft > 0) {
+      if (isOnOwnBase(en)) {
+        return { kind: 'wait', x: en.x, y: en.y, target: null, canHit: false,
+                 breach: false, stoppedBy: [], cache: cache };
+      }
+      var eb = bases.enemy;
+      var bestRetreat = candidates[0], bestRetreatScore = -1e9;
+      for (var rc = 0; rc < candidates.length; rc++) {
+        var rCand = candidates[rc];
+        var dToBase = dist(rCand.x, rCand.y, eb.x, eb.y);
+        var inPlayerThreat = 0;
+        for (var rp = 0; rp < players.length; rp++) {
+          if (dist(rCand.x, rCand.y, players[rp].x, players[rp].y) <= players[rp].atkR + en.radius * 0.55) {
+            inPlayerThreat++;
+          }
+        }
+        var rScore = -dToBase - inPlayerThreat * 90;
+        if (dToBase <= BASE_HEAL_RADIUS) rScore += 250;
+        if (rScore > bestRetreatScore) {
+          bestRetreatScore = rScore;
+          bestRetreat = rCand;
+        }
+      }
+      return { kind: 'retreat', x: bestRetreat.x, y: bestRetreat.y, target: null,
+               canHit: false, breach: false, stoppedBy: [], cache: cache };
+    }
+
+    // Offensive: hunt the isolated, coordinate focus, run the base.
+    var bestPos = null, bestTarget = null, bestScore = -1e9;
+    for (var c = 0; c < candidates.length; c++) {
+      var cand = candidates[c];
+      var defBonus = getTerrainDef(cand.x, cand.y);
+      for (var ti = 0; ti < players.length; ti++) {
+        var target = players[ti];
+        var d = dist(cand.x, cand.y, target.x, target.y);
+        var canHit = d <= en.atkR + target.radius * 0.55;
+        var effBonus = isEffective(en, target) ? 500 : 0;
+        var isoAdj = getIsolationScoreAdjustment(target);
+        var othersInRange = 0;
+        for (var oe = 0; oe < unactedEnemies.length; oe++) {
+          var other = unactedEnemies[oe];
+          if (other.id !== en.id && !other.retreating && isInAttackCircle(other, target)) othersInRange++;
+        }
+        var score = 0;
+        if (canHit) {
+          score += 1000 + effBonus + isoAdj + othersInRange * 750;
+          score += (target.maxHp - target.hp) * 16 + defBonus * 22;
+          if (en.cls === 'mage' || en.cls === 'archer') score += d * 0.45;
+        } else {
+          score -= d;
+          score += (effBonus * 0.25) + (isoAdj * 0.35) + othersInRange * 80 + defBonus * 10;
+        }
+        if (defend) {
+          var toBase = dist(cand.x, cand.y, bases.player.x, bases.player.y);
+          score += toBase <= BASE_HEAL_RADIUS ? 5000 : -toBase * 2;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestPos = cand;
+          bestTarget = target;
+        }
+      }
+    }
+    if (!bestPos) bestPos = { x: en.x, y: en.y };
+    var canHitDest = !!bestTarget &&
+      dist(bestPos.x, bestPos.y, bestTarget.x, bestTarget.y) <= en.atkR + bestTarget.radius * 0.55;
+    var baseDist = dist(bestPos.x, bestPos.y, bases.player.x, bases.player.y);
+    // Allies whose ZOC the predicted stopping point sits in: the line is
+    // what stops this enemy there (dragons ignore ZOC, so never listed).
+    var stoppedBy = en.cls === 'dragon' ? [] : players.filter(function (pl) {
+      return dist(bestPos.x, bestPos.y, pl.x, pl.y) <= zocStopDist(en, pl) + 8;
+    });
+    return { kind: canHitDest ? 'attack' : 'move', x: bestPos.x, y: bestPos.y,
+             target: bestTarget, canHit: canHitDest,
+             breach: defend && baseDist <= BASE_HEAL_RADIUS,
+             baseDist: baseDist, stoppedBy: stoppedBy, cache: cache };
+  }
+
+  function intentShortLabel(it) {
+    if (!it) return '';
+    if (it.breach) return '拠点侵入！';
+    if (it.kind === 'focus') return '集中攻撃×' + it.focusCount;
+    if (it.kind === 'retreat') return '撤退して回復';
+    if (it.kind === 'wait') return '回復待機';
+    if (it.stoppedBy && it.stoppedBy.length && it.canHit) return '封鎖線で足止め';
+    if (it.target) return '狙い：' + plateName(it.target);
+    return '移動';
+  }
+
+  function intentLongLabel(it) {
+    if (!it) return '';
+    if (it.breach) return '味方拠点へ侵入します（防衛失敗）。進路をふさいでください';
+    if (it.kind === 'focus') return plateName(it.target) + 'への集中攻撃に参加（敵×' + it.focusCount + '）';
+    if (it.kind === 'retreat') return '負傷のため敵拠点へ撤退して回復';
+    if (it.kind === 'wait') return '敵拠点で回復待機';
+    var stopped = it.stoppedBy && it.stoppedBy.length;
+    if (it.canHit && it.target) {
+      return plateName(it.target) + 'へ進んで攻撃' + (stopped ? '（封鎖線で足止め中）' : '');
+    }
+    if (it.target) {
+      return plateName(it.target) + 'へ接近' + (stopped ? '（封鎖線で止まります）' : '');
+    }
+    return '移動';
+  }
+
+
+  function runEnemyTurn() {
+    if (phase === 'ended' || placing) return;
+    clearAiTimers();
+
+    phase = 'enemy';
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    undoStack = []; // Previous actions can no longer be cancelled once the enemy turn starts
+    collidedUnitIds = {};
+    targetsInRange = [];
+    lockedTarget = null;
+    updateAllMaps();
+    updateHeader();
+    syncBattleBgm(); // enemy scene (boss scene throughout the final chapter)
+
+    var enemyHealed = applyBaseHealing('enemy');
+    updateInfoBar('<div class="hint-enemy">' + (enemyHealed ? '敵拠点で部隊が回復中…' : '敵ターン：孤立ターゲットと連携を探索中…') + '</div>');
+    render();
+
+    function processEnemyStep() {
+      if (checkVictoryOrDefeat()) return;
+      updateAllMaps();
+
+      var players = units.filter(function (u) { return u.team === 'player' && u.hp > 0; });
+      if (!players.length) {
+        checkVictoryOrDefeat();
+        return;
+      }
+
+      // 1. Trigger Enemy Focus Attack preferring isolated targets
+      var bestFocusPlayer = null;
+      var bestFocusScore = -1e9;
+      for (var p = 0; p < players.length; p++) {
+        var pl = players[p];
+        var attackers = enemyFocusMap[pl.id] || [];
+        if (attackers.length >= 2) {
+          var fScore = attackers.length * 400 + getIsolationScoreAdjustment(pl);
+          if (fScore > bestFocusScore) {
+            bestFocusScore = fScore;
+            bestFocusPlayer = pl;
+          }
+        }
+      }
+
+      if (bestFocusPlayer) {
+        var fAttackers = enemyFocusMap[bestFocusPlayer.id];
+        var isoTag = getSupportInfo(bestFocusPlayer).rawCount === 0 ? '【孤立】' : '';
+        updateInfoBar('<div class="hint-enemy">⚠ 敵が' + isoTag + '「' + plateName(bestFocusPlayer) + '」に集中攻撃 (敵×' + fAttackers.length + ')！</div>');
+        render();
+        scheduleAi(function () {
+          if (phase !== 'enemy') return;
+          performEnemyFocusAttack(guardFor(bestFocusPlayer), fAttackers);
+          updateAllMaps();
+          updateHeader();
+          render();
+          scheduleAi(processEnemyStep, AI_STEP_MS);
+        }, AI_STEP_MS);
+        return;
+      }
+
+      var unactedEnemies = units.filter(function (u) { return u.team === 'enemy' && !u.acted && u.hp > 0; });
+      if (!unactedEnemies.length) {
+        turn += 1;
+        phase = 'player';
+        for (var i = 0; i < units.length; i++) {
+          units[i].acted = false;
+          units[i].moved = false;
+          units[i].moveOrigin = null;
+          units[i].guarding = false;
+          units[i].buffAtk = 0; // 号令 lasts through the enemy turn only
+          units[i].buffDef = 0;
+        }
+        applyBaseHealing('player');
+        applySagePassiveHeal();
+        updateAllMaps();
+        updateHeader();
+        if (checkVictoryOrDefeat()) return; // defense goal
+        saveResume();
+        syncBattleBgm(); // back to the field scene for the player turn
+        updateInfoBar();
+        render();
+        return;
+      }
+
+      var en = unactedEnemies[0];
+      updateEnemyRetreatFlag(en);
+
+      // The decision itself lives in evaluateEnemyIntent (shared with
+      // the intent arrows); here it is only executed.
+      var intent = evaluateEnemyIntent(en, unactedEnemies);
+      var enCache = intent.cache || computeRayCache(en, en.x, en.y);
+
+      // ---------- Limited Retreat & Regroup Behavior (ONLY if baseHealLeft > 0) ----------
+      if (intent.kind === 'wait' || intent.kind === 'retreat') {
+        if (intent.kind === 'wait') {
+          en.acted = true;
+          updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'は拠点で回復待機中…</div>');
+          showPopups([{ x: en.x, y: en.y - en.radius - 18, text: '回復待機', color: '#4ade80', size: 13 }], {}, 650);
+          render();
+          scheduleAi(processEnemyStep, AI_STEP_MS);
+          return;
+        }
+
+        enemyWalk(en);
+        var finalRetreat = resolveCollision(intent.x, intent.y, en, function (px, py) {
+          return clampToRayCache(px, py, enCache);
+        });
+        if (!finalRetreat.blocked) {
+          en.x = finalRetreat.x;
+          en.y = finalRetreat.y;
+        }
+        en.acted = true;
+        updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'が負傷のため拠点へ撤退！(残1)</div>');
+        showPopups([{ x: en.x, y: en.y - en.radius - 18, text: '撤退!', color: '#fb923c', size: 15 }], {}, 700);
+        render();
+        scheduleAi(processEnemyStep, AI_STEP_MS);
+        return;
+      }
+
+      // ---------- Offensive AI: Hunt the Isolated + Focus Coordination ----------
+      var bestPos = { x: intent.x, y: intent.y };
+      var bestTarget = intent.target;
+
+      if (bestPos) {
+        enemyWalk(en);
+        var finalAi = resolveCollision(bestPos.x, bestPos.y, en, function (px, py) {
+          return clampToRayCache(px, py, enCache);
+        });
+        if (!finalAi.blocked) {
+          en.x = finalAi.x;
+          en.y = finalAi.y;
+        }
+      }
+
+      updateAllMaps();
+
+      if (bestTarget && isInAttackCircle(en, bestTarget)) {
+        var grp = enemyFocusMap[bestTarget.id] || [];
+        if (grp.length >= 2) {
+          updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'が包囲に合流！集中攻撃準備 (敵×' + grp.length + ')</div>');
+          render();
+          scheduleAi(processEnemyStep, AI_STEP_MS);
+          return;
+        }
+        var tgtIso = getSupportInfo(bestTarget).rawCount === 0 ? '孤立した' : '';
+        updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が' + tgtIso + plateName(bestTarget) + 'を攻撃！</div>');
+        performAttack(en, guardFor(bestTarget));
+      } else {
+        en.acted = true;
+        updateInfoBar('<div class="hint-enemy">' + plateName(en) + 'が移動中…</div>');
+      }
+
+      updateAllMaps();
+      updateHeader();
+      render();
+      scheduleAi(processEnemyStep, AI_STEP_MS);
+    }
+
+    // Enemy general's unique skill fires at the start of the enemy turn
+    // once their HP is at half or below (once per chapter). Finishing
+    // the boss in the same player turn prevents it entirely.
+    var bossHtml = tryBossSkill();
+    if (bossHtml) {
+      updateInfoBar(bossHtml);
+      render();
+    }
+    scheduleAi(processEnemyStep, bossHtml ? 1500 : (enemyHealed ? 650 : 300));
+  }
+
+  function fillRoster() {
+    ['giant', 'knight', 'soldier', 'archer', 'mage', 'armor'].forEach(function (cls, i) {
+      if (units.some(function (u) { return u.team === 'player' && u.cls === cls; })) return;
+      units.push(makeUnit('p_' + cls, 'player', cls, slots[i][0], slots[i][1]));
+    });
+  }
+  function isInjured(cls) { return !!(playerProgress[cls] && playerProgress[cls].injured); }
+
+  function quakeTargets(u) {
+    return units.filter(function (e) {
+      return e.team !== u.team && e.hp > 0 && dist(e.x, e.y, u.x, u.y) <= QUAKE_RADIUS;
+    });
+  }
+
+  // Push an enemy straight away from (fromX, fromY), stopping at the
+  // field edge, rock, or another unit. Large units (竜・大将) move half.
+  function knockback(e, fromX, fromY, amount) {
+    var dx = e.x - fromX, dy = e.y - fromY;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    dx /= d; dy /= d;
+    if (e.radius >= 30) amount = Math.round(amount / 2);
+    var pad = e.radius * 0.78;
+    var moved = 0;
+    while (moved < amount) {
+      var nx = e.x + dx * 4, ny = e.y + dy * 4;
+      if (nx < pad || nx > FW - pad || ny < pad || ny > FH - pad) break;
+      if (e.cls !== 'dragon' && getTerrainAt(nx, ny) === 'rock') break;
+      var blocked = false;
+      for (var i = 0; i < units.length; i++) {
+        var other = units[i];
+        if (other.hp > 0 && other.id !== e.id && dist(nx, ny, other.x, other.y) < minSep(e, other) - 0.5) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+      e.x = nx; e.y = ny;
+      moved += 4;
+    }
+    return moved;
+  }
+
+  // ドルガン「大地砕き」: fixed damage to every enemy within
+  // QUAKE_RADIUS plus knockback. Consumes the action; the button only
+  // appears when at least one enemy is in range.
+  function performQuake(u) {
+    var targets = quakeTargets(u);
+    attackSound('giant');
+    var hitMs = fxHitMs('giant');
+    var pops = [{ x: u.x, y: u.y - u.radius - 32, text: '大地砕き!', color: '#fbbf24', size: 18, delay: hitMs }];
+    var flashes = {};
+    var anyDefeated = false;
+    targets.forEach(function (e) {
+      e.hp = Math.max(0, e.hp - QUAKE_DMG);
+      if (e.hp <= 0) anyDefeated = true;
+      flashes[e.id] = true;
+      addAttackFx(u, e, { defeated: e.hp <= 0 });
+      pops.push({ x: e.x, y: e.y - 14, text: '-' + QUAKE_DMG, color: '#fde68a', size: 20, delay: hitMs });
+      if (e.hp > 0) {
+        knockback(e, u.x, u.y, QUAKE_PUSH);
+        updateEnemyRetreatFlag(e);
+      }
+    });
+    hitSound(anyDefeated ? 'defeat' : 'effective', hitMs / 1000);
+    u.acted = true;
+    if (u.team === 'player' && u.hp > 0 && targets.length) {
+      var popsBefore = pops.length;
+      awardExp(u, anyDefeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var i = popsBefore; i < pops.length; i++) pops[i].delay = hitMs + 160;
+    }
+    units = units.filter(function (x) { return x.hp > 0; });
+    showPopups(pops, flashes, 1500);
+  }
+
+  // バルド「号令」: allies within RALLY_RADIUS (including バルド) gain
+  // ATK/DEF until the next player turn starts, so it covers the rest
+  // of this turn's attacks and the whole enemy turn. No action cost,
+  // like かばう.
+  function performRally(u) {
+    attackSound('soldier');
+    var pops = [{ x: u.x, y: u.y - u.radius - 32, text: '号令! 攻+' + RALLY_ATK + ' 守+' + RALLY_DEF, color: '#7dd3fc', size: 17 }];
+    units.forEach(function (a) {
+      if (a.team === u.team && a.hp > 0 && dist(a.x, a.y, u.x, u.y) <= RALLY_RADIUS) {
+        a.buffAtk = RALLY_ATK;
+        a.buffDef = RALLY_DEF;
+        if (a !== u) pops.push({ x: a.x, y: a.y - a.radius - 16, text: '攻+' + RALLY_ATK + ' 守+' + RALLY_DEF, color: '#7dd3fc', size: 13 });
+      }
+    });
+    showPopups(pops, {}, 1300);
+  }
+
+  function blastTargets(u, target) {
+    return units.filter(function (e) {
+      return e.team !== u.team && e.hp > 0 && dist(e.x, e.y, target.x, target.y) <= BLAST_RADIUS;
+    });
+  }
+
+  // セオ「爆裂魔法」: the target takes a normal magic hit (DEF ignored,
+  // effective vs 鎧・巨・将 as usual) and every other enemy within
+  // BLAST_RADIUS of the target takes half. Unlike 狙撃 the main target
+  // can counter if セオ is inside its reach. Consumes the action.
+  function performBlast(atk, target) {
+    attackSound('mage');
+    var res = calcDamage(atk, target);
+    var splashDmg = Math.max(1, Math.ceil(res.dmg / 2));
+    var hitMs = fxHitMs('mage');
+    var pops = [{ x: atk.x, y: atk.y - atk.radius - 36, text: '爆裂魔法!', color: '#c4b5fd', size: 17, delay: hitMs }];
+    if (res.effective) {
+      pops.push({ x: target.x, y: target.y - target.radius - 22, text: '特効!', color: '#ffe033', size: 17, delay: hitMs });
+    }
+    var flashes = {};
+    var anyDefeated = false;
+    blastTargets(atk, target).forEach(function (e) {
+      var dmg = (e === target) ? res.dmg : splashDmg;
+      e.hp = Math.max(0, e.hp - dmg);
+      if (e.hp <= 0) anyDefeated = true;
+      flashes[e.id] = true;
+      addAttackFx(atk, e, {
+        delay: e === target ? 0 : 90,
+        effective: e === target && res.effective,
+        defeated: e.hp <= 0
+      });
+      pops.push({
+        x: e.x, y: e.y - 14, text: '-' + dmg,
+        color: e === target ? '#ffffff' : '#ddd6fe',
+        size: e === target ? 22 : 18,
+        delay: hitMs + (e === target ? 0 : 90)
+      });
+      updateEnemyRetreatFlag(e);
+    });
+    hitSound(anyDefeated ? 'defeat' : (res.effective ? 'effective' : 'normal'), hitMs / 1000);
+
+    var countered = false;
+    if (target.hp > 0 && isInAttackCircle(target, atk)) {
+      countered = true;
+      var cRes = calcDamage(target, atk);
+      atk.hp = Math.max(0, atk.hp - cRes.dmg);
+      var counterDelay = reduceMotion ? 240 : 520;
+      var cHitMs = counterDelay + fxHitMs(target.cls);
+      addAttackFx(target, atk, { delay: counterDelay, effective: cRes.effective, defeated: atk.hp <= 0 });
+      setTimeout(function () { attackSound(target.cls); }, counterDelay);
+      hitSound(atk.hp <= 0 ? 'defeat' : (cRes.effective ? 'effective' : 'normal'), cHitMs / 1000);
+      pops.push({ x: atk.x, y: atk.y - 18, text: '-' + cRes.dmg, color: '#ff8a8a', size: 19, delay: cHitMs });
+      updateEnemyRetreatFlag(atk);
+    }
+
+    atk.acted = true;
+    if (atk.team === 'player' && atk.hp > 0) {
+      var popsBefore = pops.length;
+      awardExp(atk, anyDefeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var i = popsBefore; i < pops.length; i++) pops[i].delay = hitMs + 160;
+    }
+    units = units.filter(function (x) { return x.hp > 0; });
+    showPopups(pops, flashes, countered ? 1650 : 1400);
+  }
+
+  function bossSkillOf(u) {
+    return (u && u.team === 'enemy' && u.charName && BOSS_SKILLS[u.charName]) ? BOSS_SKILLS[u.charName] : null;
+  }
+
+  // Fires a pending boss skill, if any. Returns info-bar HTML when one
+  // triggered so the enemy turn can pause on the announcement.
+  function tryBossSkill() {
+    for (var i = 0; i < units.length; i++) {
+      var b = units[i];
+      var sk = bossSkillOf(b);
+      if (!sk || b.hp <= 0 || b.bossSkillUsed) continue;
+      if (b.hp > b.maxHp / 2) continue;
+      b.bossSkillUsed = true;
+      attackSound('demon');
+      var pops = [{ x: b.x, y: b.y - b.radius - 36, text: b.charName + '「' + sk.name + '」!', color: '#f472b6', size: 19 }];
+      var flashes = {};
+      if (sk.dmg) {
+        // ヴォルネイ「戦吼」: clustered squads (連携) pay for standing
+        // close; spreading out or staying beyond 140 avoids it.
+        units.forEach(function (p) {
+          if (p.team === 'player' && p.hp > 0 && dist(p.x, p.y, b.x, b.y) <= sk.radius) {
+            p.hp = Math.max(0, p.hp - sk.dmg);
+            flashes[p.id] = true;
+            addAttackFx(b, p, { defeated: p.hp <= 0 });
+            pops.push({ x: p.x, y: p.y - 14, text: '-' + sk.dmg, color: '#f9a8d4', size: 19, delay: fxHitMs('demon') });
+          }
+        });
+        hitSound('effective', fxHitMs('demon') / 1000);
+      }
+      if (sk.heal) {
+        // ジャルク「不屈」: sustain + armor. セオ's magic ignores DEF
+        // and 集中攻撃 out-damages the heal, so burst still answers it.
+        var healed = Math.min(sk.heal, b.maxHp - b.hp);
+        b.hp += healed;
+        b.def += sk.def;
+        pops.push({ x: b.x, y: b.y - 14, text: '+' + healed + ' 回復 守+' + sk.def, color: '#4ade80', size: 17, delay: 200 });
+      }
+      units = units.filter(function (x) { return x.hp > 0; });
+      showPopups(pops, flashes, 1700);
+      return '<div class="hint-enemy">⚠ ' + b.charName + 'の固有スキル「' + sk.name + '」発動！' + sk.desc + '</div>';
+    }
+    return null;
+  }
+  function guardFor(target) {
+    for (var i = 0; i < units.length; i++) {
+      var g = units[i];
+      if (g.guarding && g.hp > 0 && g !== target && g.team === target.team && dist(g.x, g.y, target.x, target.y) <= GUARD_RADIUS) return g;
+    }
+    return target;
+  }
+
+  // ==================== Stars ====================
+  function isDefendChapter() { return CHAPTERS[currentChapterIdx].goal.type === 'defend'; }
+  function starGoalText() {
+    return isDefendChapter()
+      ? '敵を' + (DEFEND_KILL_GOALS[currentChapterIdx] || 2) + '体撃破'
+      : (TURN_GOALS[currentChapterIdx] || 8) + 'ターン以内';
+  }
+  function readStars() { try { return JSON.parse(localStorage.getItem(STAR_KEY)) || {}; } catch (e) { return {}; } }
+  // Pure star evaluation for the current board (settleBattle persists it).
+  function calculateStars() {
+    var alive = units.filter(function (u) { return u.team === 'player' && u.hp > 0; }).map(function (u) { return u.cls; });
+    var foesStart = CHAPTERS[currentChapterIdx].createUnits().filter(function (u) { return u.team === 'enemy'; }).length;
+    var foesLeft = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; }).length;
+    var bonus = isDefendChapter() ? foesStart - foesLeft >= (DEFEND_KILL_GOALS[currentChapterIdx] || 2) : turn <= (TURN_GOALS[currentChapterIdx] || 8);
+    var count = 1 + (bonus ? 1 : 0) + (alive.length === sortie.length ? 1 : 0);
+    return {
+      count: count,
+      text: '★★★'.slice(0, count) + '☆☆☆'.slice(0, 3 - count),
+      alive: alive,
+      bonus: bonus,
+      foesDefeated: foesStart - foesLeft
+    };
+  }
+
+  function settleBattle() {
+    var result = calculateStars();
+    var alive = result.alive;
+    var n = result.count;
+    // fallen members sit out the next chapter
+    Object.keys(playerProgress).forEach(function (cls) {
+      playerProgress[cls].injured = sortie.indexOf(cls) >= 0 && alive.indexOf(cls) < 0;
+    });
+    var all = readStars();
+    all[currentChapterIdx] = Math.max(n, all[currentChapterIdx] || 0);
+    try { localStorage.setItem(STAR_KEY, JSON.stringify(all)); } catch (e) {}
+    return result.text;
+  }
+
+  function totalStars() {
+    var a = readStars();
+    return Object.keys(a).reduce(function (n, k) { return n + (a[k] || 0); }, 0);
+  }
+  function hardUnlocked() { return !!readStars()[CHAPTERS.length - 1]; }
+  function hardOn() { try { return hardUnlocked() && localStorage.getItem(HARD_KEY) === 'on'; } catch (e) { return false; } }
+  function skillLimit() { return totalStars() >= 24 ? 2 : 1; }
+  function useSkill(u) { u.skillUses = (u.skillUses || 0) + 1; u.skillUsed = u.skillUses >= skillLimit(); }
+  function applyStage4() {
+    var n = totalStars(), hard = hardOn();
+    SORTIE_CAP = 5 + (n >= 30 ? 1 : 0);
+    units.forEach(function (u) {
+      if (u.team === 'player') {
+        if (n >= 6) { u.maxHp += 3; u.hp += 3; }
+        if (n >= 12) u.atk += 1;
+        if (n >= 18) u.def += 1;
+      } else if (hard) {
+        u.maxHp = Math.round(u.maxHp * 1.25); u.hp = u.maxHp; u.atk += 2;
+      }
+    });
+  }
+
+
+  // ==================== Suspended battle save (中断セーブ) ====================
+  // A separate key from the chapter-progress save (SAVE_KEY): the existing
+  // save, stars, tutorial and hard-mode records keep their exact formats.
+  // Snapshots are taken only at settled player-phase moments (battle start,
+  // after a committed player action, and at player-turn start), never while
+  // dragging, placing, reading story text, or during the enemy turn. If the
+  // page closes during the enemy turn, the last player-phase snapshot is
+  // restored and the enemy turn is replayed from that settled board.
+  var RESUME_KEY = 'senjyutsu-srpg-resume-v1';
+  var RESUME_VERSION = 1;
+
+  function isFiniteNumber(v) {
+    return typeof v === 'number' && isFinite(v);
+  }
+
+  function isPlainObject(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  function validProgressMap(progress) {
+    if (!isPlainObject(progress)) return false;
+    return Object.keys(progress).every(function (cls) {
+      var entry = progress[cls];
+      return !!UNIT_BASE[cls] && isPlainObject(entry) &&
+        isFiniteNumber(entry.lv) && entry.lv >= 1 && entry.lv <= MAX_LV &&
+        isFiniteNumber(entry.exp) && entry.exp >= 0;
+    });
+  }
+
+  function validResumeUnit(u) {
+    if (!isPlainObject(u) || !UNIT_BASE[u.cls]) return false;
+    if (u.team !== 'player' && u.team !== 'enemy') return false;
+    if (typeof u.id !== 'string' || !u.id) return false;
+    var numeric = ['x', 'y', 'hp', 'maxHp', 'atk', 'def', 'lv', 'exp',
+      'radius', 'moveBudget', 'atkR', 'cost', 'baseHealLeft'];
+    for (var i = 0; i < numeric.length; i++) {
+      if (!isFiniteNumber(u[numeric[i]])) return false;
+    }
+    if (u.x < 0 || u.x > FW || u.y < 0 || u.y > FH) return false;
+    if (u.hp <= 0 || u.maxHp <= 0 || u.hp > u.maxHp) return false;
+    if (u.lv < 1 || u.lv > MAX_LV || u.radius <= 0) return false;
+    if (u.moveOrigin !== null && u.moveOrigin !== undefined &&
+        (!isPlainObject(u.moveOrigin) ||
+         !isFiniteNumber(u.moveOrigin.x) || !isFiniteNumber(u.moveOrigin.y))) return false;
+    return true;
+  }
+
+  // Structural validation only; applyResumeState also rejects a board that
+  // is already decided. Unknown future fields are ignored by the applier.
+  function validateResumeState(data) {
+    if (!isPlainObject(data) || data.version !== RESUME_VERSION) return false;
+    if (!Number.isInteger(data.chapter) ||
+        data.chapter < 0 || data.chapter >= CHAPTERS.length) return false;
+    if (!Number.isInteger(data.turn) || data.turn < 1 || data.phase !== 'player') return false;
+    if (!Array.isArray(data.units) || !data.units.length) return false;
+    if (!Array.isArray(data.sortie) || !data.sortie.length) return false;
+    if (!isPlainObject(data.baseStock) ||
+        !isFiniteNumber(data.baseStock.player) || data.baseStock.player < 0 ||
+        !isFiniteNumber(data.baseStock.enemy) || data.baseStock.enemy < 0) return false;
+    if (!validProgressMap(data.playerProgress) ||
+        !validProgressMap(data.committedProgress)) return false;
+    if (data.stars !== undefined && !isPlainObject(data.stars)) return false;
+    if (data.undoStack !== undefined && !Array.isArray(data.undoStack)) return false;
+
+    var ids = {};
+    var players = 0, enemies = 0;
+    for (var i = 0; i < data.units.length; i++) {
+      var u = data.units[i];
+      if (!validResumeUnit(u) || ids[u.id]) return false;
+      ids[u.id] = true;
+      if (u.team === 'player') players++; else enemies++;
+    }
+    if (!players || !enemies) return false;
+    return data.sortie.every(function (cls) { return !!UNIT_BASE[cls]; });
+  }
+
+  function serializeResumeState() {
+    if (!battleActive || placing || isDragging || phase !== 'player') return null;
+    if (!units.length || !sortie.length) return null;
+    var data = {
+      version: RESUME_VERSION,
+      savedAt: Date.now(),
+      chapter: currentChapterIdx,
+      turn: turn,
+      phase: 'player',
+      units: clonePlain(units),
+      sortie: sortie.slice(),
+      baseStock: clonePlain(baseStock),
+      playerProgress: clonePlain(playerProgress),
+      committedProgress: clonePlain(committedProgress || playerProgress),
+      stars: readStars(),
+      hard: hardOn(),
+      undoStack: clonePlain(undoStack),
+      lastLvMsg: lastLvMsg
+    };
+    return validateResumeState(data) ? data : null;
+  }
+
+  function saveResume() {
+    var data = serializeResumeState();
+    if (!data) return false;
+    try {
+      window.localStorage.setItem(RESUME_KEY, JSON.stringify(data));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function readResume() {
+    try {
+      var data = JSON.parse(window.localStorage.getItem(RESUME_KEY));
+      return validateResumeState(data) ? data : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function clearResume() {
+    try { window.localStorage.removeItem(RESUME_KEY); } catch (e) {}
+  }
+
+  // Restore a validated snapshot onto the already-created chapter shell.
+  // Restored unit stats already include star rewards / hard-mode scaling,
+  // so applyStage4() must not run again for these units.
+  function applyResumeState(data) {
+    if (!validateResumeState(data)) return false;
+
+    currentChapterIdx = data.chapter;
+    terrains = CHAPTERS[currentChapterIdx].terrains;
+    bases = CHAPTERS[currentChapterIdx].bases;
+    turn = data.turn;
+    phase = 'player';
+    units = clonePlain(data.units);
+    sortie = data.sortie.slice();
+    baseStock = clonePlain(data.baseStock);
+    syncBaseStock('player');
+    syncBaseStock('enemy');
+    playerProgress = clonePlain(data.playerProgress);
+    committedProgress = clonePlain(data.committedProgress);
+    undoStack = clonePlain(data.undoStack || []);
+    lastLvMsg = data.lastLvMsg || null;
+
+    // A decided board is not a resumable battle.
+    if (isBaseBreached() || isGoalReached()) {
+      battleActive = false;
+      resumeLoaded = false;
+      clearResume();
+      return false;
+    }
+
+    battleActive = true;
+    resumeLoaded = true;
+    placing = false;
+    placeSel = null;
+    placeStart = {};
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    pendingMoveSnapshot = null;
+    collidedUnitIds = {};
+    hitFlashIds = {};
+    healingBaseTeam = null;
+    targetsInRange = [];
+    lockedTarget = null;
+    threatIds = {};
+    lastEnemyTap = { id: null, time: 0 };
+    popups = [];
+    clearFx();
+    document.getElementById('sortie-overlay').classList.remove('show');
+    document.getElementById('result-overlay').classList.remove('show');
+    document.getElementById('chapter-overlay').classList.remove('show');
+    storyState = null;
+    document.getElementById('story-overlay').classList.remove('show');
+    hideTutorial();
+    updateAllMaps();
+    updateHeader();
+    updateInfoBar('<div class="hint">中断した戦闘を再開しました（T' + turn + '）</div>');
+    render();
+    saveResume();
+    return true;
+  }
+
+  // =====================================================================

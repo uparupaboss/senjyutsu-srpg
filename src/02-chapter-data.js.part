@@ -1,0 +1,413 @@
+  // [2] CHAPTER & GAME DATA — 章データ／定義データ
+  // Future files: src/data/chapters.js, src/data/units.js, src/data/skills.js.
+  // Chapter createUnits() factories call makeUnit() from [3] at runtime.
+  // =====================================================================
+
+  // Recovery Base constants (1 heal per unit per chapter to prevent stalemates)
+  var BASE_HEAL_RADIUS = 42;
+  var BASE_HEAL_MAX_USES = 1;
+  var RETREAT_HP_RATIO = 0.40;
+  var REENGAGE_HP_RATIO = 0.65;
+
+  // Mutual Support Bonus (連携バフ) constants — STRICTLY capped at +30% ATK & +2 DEF (max 2 stacks)
+  var SUPPORT_MAX_STACKS = 2;
+  var SUPPORT_ATK_STEP = 0.15; // +15% ATK per overlapping ally
+  var SUPPORT_ATK_CAP = 0.30;  // capped at +30%
+  var SUPPORT_DEF_STEP = 1;    // +1 DEF per overlapping ally
+  var SUPPORT_DEF_CAP = 2;     // capped at +2
+
+  // Level Up & EXP constants
+  var MAX_LV = 10;
+  var EXP_TO_LEVEL = 100;
+  // Stage-1 balance: slower EXP so mains reach ~Lv5-7 late instead of Lv8-10.
+  var EXP_ATTACK = 20;
+  var EXP_DEFEAT = 40;
+  var EXP_FOCUS = 25;
+
+  // Class Change definitions triggered automatically at Lv3
+  var CLASS_CHANGES = {
+    knight:  { name: 'パラディン', icon: '聖', desc: '移動+22' },
+    soldier: { name: 'ヒーロー',   icon: '勇', desc: '地形コスト1.0x' },
+    archer:  { name: 'スナイパー', icon: '狙', desc: '射程+22/特効1.8x' },
+    armor:   { name: 'ジェネラル', icon: '将', desc: '守+3/体格UP' },
+    mage:    { name: 'セージ',     icon: '賢', desc: '射程+14/周囲回復+4' }
+  };
+
+  // Terrain definitions: BOTH combat DEF bonus and base display color
+  var TERRAIN_META = {
+    plain:  { label: '平', name: '平地', color: '#8fae62', def: 0 },
+    bush:   { label: '茂', name: '茂み', color: '#6d8b68', def: 1 },
+    forest: { label: '森', name: '森',   color: '#3f5a3c', def: 2 },
+    water:  { label: '水', name: '水辺', color: '#3d8bc2', def: -1 },
+    fort:   { label: '砦', name: '砦',   color: '#a89a7d', def: 3 },
+    rock:   { label: '岩', name: '岩',   color: '#8a8578', def: 0 }
+  };
+
+  // Terrain movement cost profiles by unit class
+  var COST_PROFILES = {
+    giant:   { plain: 1.15, bush: 1.8, forest: 2.6, water: 3.6, fort: 1.2, rock: 999 },
+    demon:   { plain: 1.10, bush: 1.6, forest: 2.2, water: 3.0, fort: 1.1, rock: 999 },
+    dragon:  { plain: 0.9,  bush: 0.9, forest: 1.0, water: 1.0, fort: 1.0, rock: 1.0 },
+    knight:  { plain: 0.8,  bush: 1.8, forest: 3.2, water: 4.5, fort: 1.2, rock: 999 },
+    soldier: { plain: 1.0,  bush: 1.5, forest: 2.0, water: 3.0, fort: 1.1, rock: 999 },
+    archer:  { plain: 1.0,  bush: 1.3, forest: 1.7, water: 3.0, fort: 1.1, rock: 999 },
+    armor:   { plain: 1.15, bush: 2.2, forest: 3.0, water: 4.5, fort: 1.3, rock: 999 },
+    mage:    { plain: 1.0,  bush: 1.4, forest: 1.9, water: 3.2, fort: 1.1, rock: 999 }
+  };
+
+  var WEAK_LABELS = {
+    giant:   '弱:術',
+    demon:   '弱:術',
+    dragon:  '弱:弓',
+    knight:  '弱:鎧',
+    soldier: '均衡',
+    archer:  '弱:騎',
+    armor:   '弱:術',
+    mage:    '弱:騎'
+  };
+
+  // Named characters: ally squad members and the enemy generals.
+  // unit.name stays the class name; charName is the personal name.
+  var PLAYER_NAMES = {
+    knight: 'アレン', soldier: 'バルド', archer: 'リーナ',
+    armor: 'ルグナー', mage: 'セオ', giant: 'ドルガン'
+  };
+  var ENEMY_SPEAKERS = { 'ヴォルネイ': true, 'ジャルク': true };
+
+  // Base (Lv1, unpromoted) stats per class. makeUnit builds from this and
+  // the debug level buttons recalculate from it, so the two never drift.
+  var UNIT_BASE = {
+    giant:   { icon: '巨', name: 'ジャイアント', cost: 1, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
+    demon:   { icon: '将', name: '大将',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
+    dragon:  { icon: '竜', name: 'ドラゴン',     cost: 2, radius: 30, hp: 40, atk: 13, def: 7,  moveBudget: 145, atkR: 68 },
+    knight:  { icon: '騎', name: 'ナイト',       cost: 1, radius: 21, hp: 22, atk: 10, def: 5,  moveBudget: 192, atkR: 54 },
+    soldier: { icon: '歩', name: 'ソルジャー',   cost: 1, radius: 21, hp: 22, atk: 9,  def: 5,  moveBudget: 136, atkR: 58 },
+    archer:  { icon: '弓', name: 'アーチャー',   cost: 1, radius: 21, hp: 17, atk: 10, def: 4,  moveBudget: 116, atkR: 150 },
+    armor:   { icon: '鎧', name: 'アーマー',     cost: 1, radius: 21, hp: 26, atk: 10, def: 10, moveBudget: 104, atkR: 52 },
+    mage:    { icon: '術', name: 'メイジ',       cost: 1, radius: 21, hp: 14, atk: 11, def: 2,  moveBudget: 112, atkR: 122 }
+  };
+
+  // ==================== Chapters 1-6 (with Recovery Bases) ====================
+  var CHAPTERS = [
+    {
+      title: '第1章「平原の遭遇戦」',
+      goal: {type:'all',text:'敵を全滅'}, stock: [3, 2], bg: 'ch01',
+      shortTitle: '第1章 平原の遭遇戦',
+      story: '連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有',
+      desc: '平原と中央の砦。敵: 歩×2・鎧・術(4)',
+      synopsis: 'アルシオン帝国が国境を越えた。セルリア王国の小隊アレン隊は、国境平原で帝国先遣隊と遭遇する。',
+      talkBefore: [['アレン', '敵は先遣隊だ。ここで止める'], ['バルド', '砦を取るか、茂みで受けるかだな'], ['リーナ', '孤立した奴から狙われる。固まって行こう']],
+      talkAfter: [['セオ', '先遣隊は退いた。でも、これは始まりに過ぎない']],
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
+      terrains: [
+        { type: 'bush', x: 195, y: 390, r: 44 },
+        { type: 'fort', x: 195, y: 292, r: 34 }
+      ],
+      createUnits: function () {
+        return makePlayerSquad().concat([
+          makeUnit('e1', 'enemy', 'soldier', 112, 168),
+          makeUnit('e2', 'enemy', 'soldier', 278, 168),
+          makeUnit('e3', 'enemy', 'armor',   195, 212),
+          makeUnit('e4', 'enemy', 'mage',    195, 118)
+        ]);
+      }
+    },
+    {
+      title: '第2章「森の伏兵」',
+      goal: {type:'break',text:'敵拠点へ突破'}, stock: [3, 2], bg: 'ch02',
+      shortTitle: '第2章 森の伏兵',
+      story: '深い森を抜ける街道。連携は最大2体分(攻+30%・守+2)。',
+      desc: '左右に大森林。敵: 騎×2・弓×2・鎧(5)',
+      synopsis: '本隊と合流するため森を抜けるアレン隊。だが森には帝国の伏兵が潜んでいた。',
+      talkBefore: [['ルグナー', '森の敵は硬い。無理に倒すな'], ['アレン', '突破して本隊と合流する']],
+      talkAfter: [['バルド', '合流できた。次は橋を守る']],
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 56 } },
+      terrains: [
+        { type: 'forest', x: 56,  y: 220, r: 72 },
+        { type: 'forest', x: 52,  y: 342, r: 76 },
+        { type: 'forest', x: 58,  y: 462, r: 70 },
+        { type: 'forest', x: 334, y: 220, r: 72 },
+        { type: 'forest', x: 338, y: 342, r: 76 },
+        { type: 'forest', x: 332, y: 462, r: 70 },
+        { type: 'bush',   x: 195, y: 342, r: 30 },
+        { type: 'fort',   x: 195, y: 248, r: 28 }
+      ],
+      createUnits: function () {
+        return makePlayerSquad().concat([
+          makeUnit('e1', 'enemy', 'knight', 136, 174),
+          makeUnit('e2', 'enemy', 'knight', 254, 174),
+          makeUnit('e3', 'enemy', 'armor',  195, 248),
+          makeUnit('e4', 'enemy', 'archer', 112, 108),
+          makeUnit('e5', 'enemy', 'archer', 278, 108)
+        ]);
+      }
+    },
+    {
+      title: '第3章「川辺の橋渡し」',
+      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [4, 0], bg: 'ch03',
+      shortTitle: '第3章 川辺の橋渡し',
+      story: '大河を分断する2本の石橋。敵は引かない。橋の出口をふさいで迎え撃て。',
+      desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
+      synopsis: '本隊が川を渡る間、アレン隊は橋の砦を守る。物資は限られている。',
+      talkBefore: [['ドルガン', '橋は俺が塞ぐ'], ['セオ', '物資は計画的に。回復は誰に使うか選んで']],
+      talkAfter: [['アレン', '本隊が渡り切った。反撃に移る']],
+      bases: { player: { x: 195, y: 630 }, enemy: { x: 195, y: 56 } },
+      // River: full-width band y=298..382; bridges x=94..150 / 240..296 are
+      // plain ground over it (listed after the river so they win the lookup).
+      terrains: [
+        { type: 'water', rect: true, x: 0,   y: 298, w: 390, h: 84 },
+        { type: 'plain', bridge: true, rect: true, x: 94,  y: 298, w: 56, h: 84 },
+        { type: 'plain', bridge: true, rect: true, x: 240, y: 298, w: 56, h: 84 },
+        { type: 'fort',  x: 122, y: 266, r: 28 },
+        { type: 'bush',  x: 268, y: 416, r: 30 }
+      ],
+      createUnits: function () {
+        return [
+          makeUnit('p1', 'player', 'giant',  122, 476),
+          makeUnit('p2', 'player', 'knight', 268, 492),
+          makeUnit('p3', 'player', 'archer', 195, 578),
+          makeUnit('p4', 'player', 'mage',   296, 566),
+          makeUnit('p5', 'player', 'armor',  122, 552),
+          makeUnit('e1', 'enemy',  'armor',  122, 240),
+          makeUnit('e2', 'enemy',  'armor',  268, 232),
+          makeUnit('e3', 'enemy',  'mage',   112, 148),
+          makeUnit('e4', 'enemy',  'mage',   278, 148),
+          makeUnit('e5', 'enemy',  'knight', 195, 118)
+        ];
+      }
+    },
+    {
+      title: '第4章「双城の挟撃」',
+      goal: {type:'all',text:'敵を全滅'}, stock: [3, 4], lv: 2, bg: 'ch04',
+      shortTitle: '第4章 双城の挟撃',
+      story: '東西にそびえる双子の砦。回復を使い切った敵はもう引かない。',
+      desc: '左右に砦(守+3)。敵: 騎×2・弓・歩・術(5)',
+      synopsis: '国境の双子の砦を帝国に奪われた。両砦を取り返さなければ補給線が切れる。',
+      talkBefore: [['リーナ', '左右に分かれた敵。部隊を分ける？'], ['アレン', '分ければ連携が切れる。片側から潰す']],
+      talkAfter: [['バルド', '補給線は守れた']],
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
+      terrains: [
+        { type: 'fort',   x: 78,  y: 290, r: 42 },
+        { type: 'fort',   x: 312, y: 290, r: 42 },
+        { type: 'bush',   x: 195, y: 430, r: 36 },
+        { type: 'forest', x: 195, y: 170, r: 46 },
+        { type: 'rock',   x: 195, y: 310, r: 24 }
+      ],
+      createUnits: function () {
+        return makePlayerSquad().concat([
+          makeUnit('e1', 'enemy', 'knight',  78,  290),
+          makeUnit('e2', 'enemy', 'knight',  312, 290),
+          makeUnit('e3', 'enemy', 'archer',  78,  196),
+          makeUnit('e4', 'enemy', 'soldier', 195, 224),
+          makeUnit('e5', 'enemy', 'mage',    312, 196)
+        ]);
+      }
+    },
+    {
+      title: '第5章「竜の巣窟」',
+      goal: {type:'boss',text:'ドラゴン撃破',cls:'dragon'}, stock: [4, 3], lv: 3, bg: 'ch05',
+      shortTitle: '第5章 竜の巣窟',
+      story: '険しい岩山の先に潜む飛竜。弓の特効と連携で射落とせ！',
+      desc: '岩山と飛竜ボス。敵: 竜・弓・術・鎧(4)',
+      synopsis: '帝国の軍用竜が岩場に巣を作り、補給路を脅かしている。',
+      talkBefore: [['リーナ', '竜は私の矢が効く。射程に入れて'], ['ルグナー', '集中攻撃で一気に落とせ']],
+      talkAfter: [['セオ', '竜騎兵まで出してくるなんて、本気だ']],
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 60 } },
+      terrains: [
+        { type: 'rock',   x: 72,  y: 280, r: 36 },
+        { type: 'rock',   x: 318, y: 280, r: 36 },
+        { type: 'rock',   x: 195, y: 365, r: 28 },
+        { type: 'water',  x: 105, y: 420, rx: 48, ry: 26 },
+        { type: 'forest', x: 285, y: 420, r: 42 },
+        { type: 'fort',   x: 195, y: 170, r: 38 }
+      ],
+      createUnits: function () {
+        return makePlayerSquad().concat([
+          makeUnit('e1', 'enemy', 'dragon', 195, 168),
+          makeUnit('e2', 'enemy', 'archer', 110, 140),
+          makeUnit('e3', 'enemy', 'mage',   280, 140),
+          makeUnit('e4', 'enemy', 'armor',  195, 256)
+        ]);
+      }
+    },
+    {
+      title: '第6章「先遣軍との決戦」',
+      goal: {type:'boss',text:'大将撃破',cls:'demon'}, stock: [4, 4], lv: 3, bg: 'ch06',
+      shortTitle: '第6章 先遣軍との決戦',
+      story: '砦の大将と竜の双ボス。術・弓の特効と連携を駆使せよ！',
+      desc: '先遣軍将軍との決戦。敵: 竜・大将・術・騎(4)',
+      synopsis: '帝国先遣軍の将軍ヴォルネイが姿を現した。ここで叩けば侵攻は止まる。',
+      talkBefore: [['ヴォルネイ', '小隊風情が、よくここまで'], ['アレン', '国境は渡さない']],
+      talkAfter: [['ヴォルネイ', '先遣軍は退く……だが本軍が来る'], ['アレン', '来るなら、迎え撃つだけだ']],
+      bossName: 'ヴォルネイ',
+      bases: { player: { x: 195, y: 634 }, enemy: { x: 195, y: 58 } },
+      terrains: [
+        { type: 'fort',   x: 195, y: 146, r: 46 },
+        { type: 'fort',   x: 195, y: 492, r: 34 },
+        { type: 'rock',   x: 92,  y: 260, r: 28 },
+        { type: 'rock',   x: 298, y: 260, r: 28 },
+        { type: 'rock',   x: 92,  y: 410, r: 28 },
+        { type: 'rock',   x: 298, y: 410, r: 28 },
+        { type: 'water',  x: 42,  y: 185, rx: 32, ry: 52 },
+        { type: 'water',  x: 348, y: 185, rx: 32, ry: 52 }
+      ],
+      createUnits: function () {
+        return makePlayerSquad().concat([
+          makeUnit('e1', 'enemy', 'demon',  195, 146),
+          makeUnit('e2', 'enemy', 'dragon', 105, 178),
+          makeUnit('e3', 'enemy', 'mage',   290, 178),
+          makeUnit('e4', 'enemy', 'knight', 195, 262)
+        ]);
+      }
+    }
+  ];
+
+
+  // ==================== Chapter packs (data only) ====================
+  // To add a chapter, append one defineChapter() call. Nothing else needs editing.
+  //   goal: 'all' | 'break' | ['defend', turns] | ['boss', cls]
+  //   stock: [player, enemy] supplies / lv: enemy level
+  //   bg: optional FIELD_BG_SRC key for a battlefield picture (e.g. 'ch02')
+  //   land: [type, x, y, r]  (water ellipse: [type, x, y, rx, ry])
+  //         ['rect', type, x, y, w, h]  rectangle, x/y = top-left corner
+  //         ['bridge', x, y, w, h]  plain-ground bridge deck (rect)
+  //   foes: [cls, x, y]
+  //   synopsis: あらすじ / talkBefore・talkAfter: [[話者, セリフ], ...]
+  //   bossName: 敵大将（demon）の個人名（任意）
+  function defineChapter(d) {
+    var n = CHAPTERS.length + 1;
+    var g = [].concat(d.goal);
+    var goal = { type: g[0] };
+    if (g[0] === 'all') goal.text = '敵を全滅';
+    if (g[0] === 'break') goal.text = '敵拠点へ突破';
+    if (g[0] === 'defend') { goal.turns = g[1]; goal.text = g[1] + 'ターン拠点防衛'; }
+    if (g[0] === 'boss') { goal.cls = g[1]; goal.text = (g[1] === 'demon' ? '大将' : 'ドラゴン') + '撃破'; }
+    CHAPTERS.push({
+      title: '第' + n + '章「' + d.name + '」',
+      shortTitle: '第' + n + '章 ' + d.name,
+      story: d.story, desc: d.story, goal: goal, stock: d.stock, bg: d.bg || null,
+      synopsis: d.synopsis || '', talkBefore: d.talkBefore || [], talkAfter: d.talkAfter || [],
+      bossName: d.bossName || null,
+      bases: { player: { x: 195, y: 632 }, enemy: { x: 195, y: 58 } },
+      terrains: d.land.map(function (t) {
+        if (t[0] === 'rect') return { type: t[1], rect: true, x: t[2], y: t[3], w: t[4], h: t[5] };
+        if (t[0] === 'bridge') return { type: 'plain', bridge: true, rect: true, x: t[1], y: t[2], w: t[3], h: t[4] };
+        return t[0] === 'water'
+          ? { type: t[0], x: t[1], y: t[2], rx: t[3], ry: t[4] }
+          : { type: t[0], x: t[1], y: t[2], r: t[3] };
+      }),
+      createUnits: function () {
+        var up = (d.lv || 1) - 1;
+        return makePlayerSquad().concat(d.foes.map(function (f, i) {
+          var u = makeUnit('e' + (i + 1), 'enemy', f[0], f[1], f[2]);
+          var fu = up + (f[3] || 0); // optional per-foe level offset (bosses)
+          u.lv = fu + 1;
+          u.maxHp += fu * 2; u.hp = u.maxHp;
+          u.atk += fu; u.def += Math.floor(fu / 2);
+          return u;
+        }));
+      }
+    });
+  }
+
+  // ---- Pack 2: chapters 7-12 ----
+  defineChapter({ name: '荒野の追撃', goal: 'all', stock: [3, 3], lv: 4, bg: 'ch07', story: '退却する帝国残党を荒野で追う。',
+    synopsis: '王国は反攻を決めた。退却する帝国残党を荒野で追う。物資は少ない。',
+    talkBefore: [['バルド', '追撃だ。短期決戦で行く'], ['リーナ', '敵ナイトの機動に注意']],
+    talkAfter: [['アレン', '帝国領に入る。ここからは攻める側だ']],
+    land: [['rock',100,330,30],['rock',290,330,30],['bush',195,400,40]],
+    foes: [['knight',90,180],['knight',300,180],['soldier',150,220],['soldier',240,220],['mage',195,130]] });
+  defineChapter({ name: '密林の進軍', goal: 'break', stock: [3, 3], lv: 4, bg: 'ch08', story: '密林を抜けて敵陣の奥へ。',
+    synopsis: '帝国領の密林。移動が歪み、隊列が乱れる。',
+    talkBefore: [['ルグナー', '俺は遅い。置いていくか？'], ['アレン', '置いていかない。固まって進む']],
+    talkAfter: [['セオ', '密林を抜けた。湖が見える']],
+    land: [['forest',80,260,70],['forest',310,380,70],['bush',195,320,34]],
+    foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260],['knight',110,300],['soldier',195,110]] });
+  defineChapter({ name: '湖畔の籠城', goal: ['defend', 8], stock: [4, 0], lv: 6, bg: 'ch09', story: '湖の間の狭路をふさいで、援軍が来るまで持ちこたえろ。',
+    synopsis: 'ミレ湖畔の砦を奪ったアレン隊。帝国の反撃を籠城で受ける。',
+    talkBefore: [['ドルガン', '湖の間は俺が塞ぐ'], ['セオ', '敵に物資はない。狭路で止めれば拠点へは行かせない']],
+    talkAfter: [['バルド', '砦は守り切った。関所が見えてきた']],
+    land: [['water',70,350,70,45],['water',320,350,70,45],['fort',195,470,44]],
+    foes: [['knight',120,230],['knight',270,230],['soldier',195,275],['armor',195,195],['archer',300,150],['knight',80,270],['knight',310,270]] });
+  defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 5, bg: 'ch10', story: '重装兵が守る狭い関所。',
+    synopsis: '帝都への道を塞ぐ黒鉄関。隘路の砦に重装兵が陣取る。',
+    talkBefore: [['セオ', '重装兵には私の魔法が効く'], ['アレン', '集中攻撃で関を破る']],
+    talkAfter: [['リーナ', '関所突破。あとは竜騎兵だけ']],
+    land: [['rock',60,300,55],['rock',330,300,55],['fort',195,260,40]],
+    foes: [['armor',150,250],['armor',240,250],['mage',110,150],['mage',280,150],['archer',195,110],['knight',195,330]] });
+  defineChapter({ name: '蒼竜の再来', goal: ['boss', 'dragon'], stock: [4, 3], lv: 6, bg: 'ch11', story: '新たな飛竜が空を覆う。',
+    synopsis: '川の向こうに帝国竜騎兵の本隊。渡河中に狙われる。',
+    talkBefore: [['リーナ', '危険範囲を見て。竜の届く場所に立つな'], ['アレン', '渡り切って、竜を落とす']],
+    talkAfter: [['バルド', '竜騎兵は退いた。帝都は近い']],
+    land: [['water',195,360,80,35],['forest',70,440,45],['fort',195,180,40]],
+    foes: [['dragon',195,178,3],['knight',90,230],['knight',300,230],['mage',195,100],['archer',110,140],['armor',195,270]] });
+  defineChapter({ name: '帝都への道', goal: ['boss', 'demon'], stock: [4, 4], lv: 7, bg: 'ch12', story: '帝国本軍の大将ジャルクとの決戦。',
+    synopsis: '帝国本軍の大将ジャルクが帝都前で待ち受ける。連携と物資のすべてを賭けた決戦。',
+    talkBefore: [['ジャルク', 'セルリアの小隊か。よくぞここまで'], ['アレン', '戦争を終わらせに来た']],
+    talkAfter: [['ジャルク', '……見事だ。講和を申し入れる'], ['アレン', '帰ろう。みんなで']],
+    bossName: 'ジャルク',
+    land: [['fort',195,150,46],['fort',195,480,36],['rock',90,300,30],['rock',300,300,30]],
+    foes: [['demon',195,148,2],['dragon',95,200,1],['armor',195,260],['mage',300,190],['archer',320,110],['knight',80,300],['soldier',310,300]] });
+
+  // ==================== First-time tutorials (chapters 1-3) ====================
+  // One short tip per chapter, shown once when the battle actually starts
+  // (sortie confirmed), after the synopsis/dialogue flow. Seen chapters are
+  // remembered in localStorage so replays and chapter-select revisits stay
+  // quiet; a full reset clears the record along with the save.
+  var TUTORIAL_KEY = 'senjyutsu-srpg-tutorial-v1';
+  var TUTORIALS = [
+    {
+      title: '移動と反撃',
+      body: '味方をドラッグし、指を離すと移動確定。そのターンは再移動できません（キャンセル可）。\n' +
+            '敵周りの紫の円に入ると、その場で移動が止まります。逆に味方の水色の封鎖線に入った敵もそこで止まります。\n' +
+            '敵をタップすると危険範囲と次の狙い（橙の矢印）が見えます。攻撃した敵が生き残り、こちらが敵の射程内なら反撃を受けます。'
+    },
+    {
+      title: 'スキル',
+      body: '6人全員が、各章1回だけ固有スキルを使えます。\n' +
+            '移動後に下のボタンで発動します（アレンだけは敵を倒すと自動で再行動）。内容は出撃画面で確認できます。'
+    },
+    {
+      title: '橋をふさぐ',
+      body: '橋の出口に味方を置くと、水色の封鎖線が川とつながって敵はそこで止まります。ドラッグ中は敵全員の狙い（橙の矢印）が見えるので、止められているか確認できます。\n' +
+            '攻撃ボタンの「与◯／受◯」で反撃ダメージを確認。リーナの狙撃は反撃なし、ルグナーの「かばう」は緑の円内の味方への攻撃を肩代わりします。'
+    }
+  ];
+
+  // ==================== Sortie, star & reward data ====================
+  var SORTIE_CAP = 5, STAR_KEY = 'senjyutsu-srpg-stars';
+  // Star bonus goals per chapter (stage-1 balance; defend chapters use kills).
+  var TURN_GOALS = [5, 5, 0, 4, 4, 5, 5, 5, 0, 5, 4, 4];
+  var DEFEND_KILL_GOALS = { 2: 2, 8: 4 }; // chapter index -> foes to defeat
+
+  var slots = [[140,560],[62,592],[246,590],[326,596],[195,622],[70,525]];
+
+  // ==================== Character skill data (once per chapter) ====================
+  var SKILL_TEXT = {
+    knight: '再行動：撃破後に自動でもう一度行動',
+    armor: 'かばう：半径80の味方への攻撃を肩代わり',
+    archer: '狙撃：反撃されない攻撃',
+    giant: '大地砕き：半径100の敵全員に6ダメージ＋吹き飛ばし',
+    soldier: '号令：半径120の味方に攻+2・守+2（次の味方ターンまで）',
+    mage: '爆裂魔法：対象と半径72の敵に魔法ダメージ'
+  };
+  var GUARD_RADIUS = 80;
+  var QUAKE_RADIUS = 100, QUAKE_DMG = 6, QUAKE_PUSH = 48; // ドルガン「大地砕き」
+  var RALLY_RADIUS = 120, RALLY_ATK = 2, RALLY_DEF = 2;   // バルド「号令」
+  var BLAST_RADIUS = 72;                                  // セオ「爆裂魔法」
+
+  // ==================== Enemy general skill data (once per chapter) ====================
+  // Each general has a different unique skill. Both trigger the same
+  // readable way: at the start of the enemy turn once their HP is at
+  // half or below, so the player can prevent it by finishing the boss
+  // that turn, and the effect itself has a positional answer.
+  var BOSS_SKILLS = {
+    'ヴォルネイ': { name: '戦吼', desc: '半径140以内の味方全員に4ダメージ', radius: 140, dmg: 4 },
+    'ジャルク': { name: '不屈', desc: '自身のHPを12回復し、守+3（永続）', heal: 12, def: 3 }
+  };
+
+  // ==================== Star reward & hard-mode data ====================
+  var HARD_KEY = 'senjyutsu-srpg-hard';
+  var REWARDS = [[6, '全員HP+3'], [12, '全員 攻+1'], [18, '全員 守+1'], [24, 'スキル各章2回'], [30, '出撃コスト上限+1']];
+
+  // =====================================================================

@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>MOVE TEST: 12 CHAPTERS (BALANCED)</title>
+<style>
+  :root {
+    --navy-dark: #090f1c;
+    --navy-panel: #111a2e;
+    --gold: #d4af37;
+    --gold-light: #f7e39c;
+    --text-main: #f3f0e6;
+    --text-sub: #b4c0d4;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--navy-dark);
+    color: var(--text-main);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Top header: height follows its content (1 row wide, 2 rows narrow).
+     It is a normal flex item above <main>, so it can never overlap the field:
+     when it grows, the battlefield below shrinks instead. */
+  header {
+    min-height: 34px;
+    flex: 0 0 auto;
+    background: var(--navy-panel);
+    border-bottom: 1px solid var(--gold);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    padding: calc(4px + env(safe-area-inset-top, 0px)) 5px 4px;
+    gap: 3px 6px;
+    position: relative;
+    z-index: 5;
+  }
+
+  .head-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+
+  .phase-badge {
+    background: #1e4280;
+    border: 1px solid #7ab5ff;
+    color: #e6f1ff;
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-size: 9px;
+    font-weight: 800;
+    white-space: nowrap;
+  }
+
+  .phase-badge.enemy {
+    background: #801e1e;
+    border-color: #ff9c9c;
+    color: #ffe6e6;
+  }
+
+  .chapter-title {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--gold-light);
+    line-height: 1.3;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .alive-badge {
+    font-size: 9px;
+    color: #dbeafe;
+    background: #172542;
+    border: 1px solid #334e80;
+    border-radius: 3px;
+    padding: 1px 4px;
+    white-space: nowrap;
+  }
+
+  .head-btns {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 3px;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  button {
+    background: #202f4f;
+    border: 1px solid var(--gold);
+    color: var(--gold-light);
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 3px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    touch-action: manipulation;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  button:active {
+    transform: scale(0.95);
+    filter: brightness(1.15);
+  }
+
+  button.primary {
+    background: linear-gradient(180deg, #e5c352 0%, #b88f1e 100%);
+    color: #161205;
+    border-color: #fff2b8;
+  }
+
+  button.atk-btn {
+    background: linear-gradient(180deg, #e04848 0%, #a32020 100%);
+    border-color: #ffb8b8;
+    color: #fff;
+    padding: 4px 8px;
+    font-size: 10px;
+    font-weight: 800;
+  }
+
+  button.focus-btn {
+    background: linear-gradient(180deg, #f5d158 0%, #c99214 100%);
+    border-color: #fff5c2;
+    color: #1d1402;
+    padding: 4px 8px;
+    font-size: 10px;
+    font-weight: 900;
+  }
+
+  button.wait-btn {
+    background: #243554;
+    border-color: #7da3d9;
+    color: #e6f0ff;
+    padding: 4px 7px;
+    font-size: 10px;
+  }
+
+  button.undo-btn {
+    background: #3b2d18;
+    border-color: #f0c05a;
+    color: #ffe8a3;
+    padding: 4px 7px;
+    font-size: 10px;
+  }
+
+  button:disabled {
+    opacity: 0.35;
+    filter: grayscale(0.7);
+    cursor: default;
+  }
+
+  button:disabled:active {
+    transform: none;
+    filter: grayscale(0.7);
+  }
+
+  #btn-cancel {
+    padding: 3px 4px;
+  }
+
+  #btn-bgm {
+    min-width: 48px;
+  }
+
+  #btn-bgm.off {
+    background: #1a2233;
+    border-color: #5b6b84;
+    color: #93a3ba;
+  }
+
+  header button {
+    padding: 3px 4px;
+    font-size: 9px;
+  }
+
+  /* Narrow widths (Space pane / phones): two-row header so the chapter
+     title + victory condition and every button stay fully readable.
+     The header grows downward in flow and <main> shrinks to match. */
+  @media (max-width: 640px) {
+    header {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      gap: 4px;
+      padding-left: 6px;
+      padding-right: 6px;
+      padding-bottom: 5px;
+    }
+    .head-left { flex: 0 0 auto; width: 100%; gap: 5px; }
+    .chapter-title { font-size: 11.5px; }
+    .phase-badge, .alive-badge { font-size: 9.5px; padding: 2px 5px; flex-shrink: 0; }
+    .head-btns { width: 100%; flex-wrap: nowrap; gap: 4px; }
+    .head-btns button { flex: 1 1 0; min-width: 0; padding: 5px 2px; font-size: 10px; }
+    .head-btns #btn-cancel { flex: 1.55 1 0; }
+    #btn-bgm { min-width: 0; }
+  }
+  @media (max-width: 360px) {
+    .chapter-title { font-size: 10.5px; }
+    .head-btns button { font-size: 9.5px; padding: 5px 1px; }
+  }
+
+  main {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  #canvas-wrap {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  canvas {
+    /* Fit the whole 390x680 field inside the space left between header
+       and footer, preserving its ratio (letterboxed, never cropped). */
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    aspect-ratio: 390 / 680;
+    display: block;
+    border: 1.5px solid var(--gold);
+    border-radius: 6px;
+    background: #8fae62;
+    touch-action: none;
+  }
+
+  /* Bottom info bar (~58px, grows in flow if its content needs more) */
+  footer {
+    min-height: 58px;
+    flex: 0 0 auto;
+    background: var(--navy-panel);
+    border-top: 1px solid var(--gold);
+    padding: 3px 7px max(3px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+  }
+
+  .hint {
+    text-align: center;
+    color: var(--text-sub);
+    font-size: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hint-focus {
+    text-align: center;
+    color: #ffe066;
+    font-size: 10px;
+    font-weight: 800;
+    white-space: nowrap;
+  }
+
+  .hint-enemy {
+    text-align: center;
+    color: #ff9c7b;
+    font-size: 10px;
+    font-weight: 800;
+    white-space: nowrap;
+  }
+
+  .hint-lv {
+    text-align: center;
+    color: #fde047;
+    font-size: 10px;
+    font-weight: 800;
+    white-space: nowrap;
+  }
+
+  .info-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    line-height: 1.15;
+    min-width: 0;
+  }
+
+  .unit-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .unit-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    font-size: 10px;
+    font-weight: 900;
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.6);
+  }
+
+  .unit-icon.player { background: #2563eb; }
+  .unit-icon.enemy { background: #dc2626; }
+
+  .unit-name {
+    font-size: 11.5px;
+    font-weight: 800;
+    color: var(--gold-light);
+  }
+
+  .lv-chip {
+    display: inline-block;
+    background: #33270d;
+    border: 1px solid var(--gold);
+    color: #fde047;
+    font-size: 9px;
+    font-weight: 900;
+    padding: 0 3px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .lv-chip.promoted {
+    background: linear-gradient(180deg, #f5d158 0%, #c99214 100%);
+    color: #1f1400;
+    border-color: #fff5c2;
+  }
+
+  .retreat-chip {
+    display: inline-block;
+    background: #451a03;
+    border: 1px solid #fb923c;
+    color: #fed7aa;
+    font-size: 9px;
+    font-weight: 800;
+    padding: 0 3px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .base-badge {
+    display: inline-block;
+    background: #143628;
+    border: 1px solid #4ade80;
+    color: #bbf7d0;
+    font-size: 8.5px;
+    font-weight: 800;
+    padding: 0 3px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .base-badge.used {
+    background: #272d3a;
+    border-color: #64748b;
+    color: #94a3b8;
+  }
+
+  .moved-chip {
+    display: inline-block;
+    background: #3b2d18;
+    border: 1px solid #f0c05a;
+    color: #ffe8a3;
+    font-size: 8.5px;
+    font-weight: 800;
+    padding: 0 3px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .synergy-badge {
+    display: inline-block;
+    background: #064e3b;
+    border: 1px solid #34d399;
+    color: #a7f3d0;
+    font-size: 9px;
+    font-weight: 800;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .isolated-badge {
+    display: inline-block;
+    background: #431407;
+    border: 1px solid #fb923c;
+    color: #fed7aa;
+    font-size: 9px;
+    font-weight: 800;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .stat-text {
+    font-size: 9.5px;
+    color: #dbe3f0;
+    white-space: nowrap;
+  }
+
+  .badges-wrap {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .terrain-badge {
+    display: inline-block;
+    background: #1a2944;
+    border: 1px solid #4d6fa3;
+    color: #a8d4ff;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .terrain-badge.def-neg { border-color: #f87171; color: #fecaca; background: #3d1818; }
+  .terrain-badge.def-pos { border-color: #6ee7b7; color: #d1fae5; background: #143628; }
+
+  .weak-badge {
+    display: inline-block;
+    background: #3d1828;
+    border: 1px solid #f472b6;
+    color: #fbcfe8;
+    font-size: 9px;
+    font-weight: 800;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+
+  .exp-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 8.5px;
+    color: #a5f3fc;
+    font-weight: 800;
+    white-space: nowrap;
+  }
+
+  .exp-bar {
+    width: 30px;
+    height: 6px;
+    background: #0b1220;
+    border: 1px solid #38bdf8;
+    border-radius: 3px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .exp-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #38bdf8 0%, #fde047 100%);
+  }
+
+  .act-btns {
+    display: flex;
+    gap: 3px;
+    flex-shrink: 0;
+    align-items: center;
+  }
+
+  .status-msg {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #ffe08a;
+    white-space: nowrap;
+  }
+
+  /* Debug level buttons (?debug=1 only): dashed pink so they never read as game UI */
+  #info-bar {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  #debug-bar {
+    display: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    border-top: 1px dashed #3c517a;
+    padding-top: 3px;
+  }
+
+  body.debug-mode #debug-bar {
+    display: flex;
+  }
+
+  .debug-label {
+    font-size: 8px;
+    font-weight: 900;
+    letter-spacing: 0.12em;
+    color: #f472b6;
+    border: 1px dashed #f472b6;
+    border-radius: 3px;
+    padding: 0 3px;
+    white-space: nowrap;
+  }
+
+  .debug-target {
+    font-size: 9px;
+    color: var(--text-sub);
+    margin-right: auto;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  button.debug-btn {
+    background: #2a1220;
+    border: 1px dashed #f472b6;
+    color: #fbcfe8;
+    font-size: 9.5px;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 4px;
+    min-width: 38px;
+  }
+
+  .sortie-row {
+    display: flex;
+    gap: 5px;
+    align-items: stretch;
+  }
+
+  .sortie-row .chapter-opt {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .sortie-debug {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    justify-content: center;
+  }
+
+  .sortie-debug .debug-btn {
+    flex: 1;
+    padding: 2px 5px;
+  }
+
+  /* Placement phase (stage 3): swap starting slots before the battle */
+  .place-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .place-hint {
+    flex: 1 1 170px;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: var(--gold-light);
+  }
+
+  .place-bar button {
+    padding: 7px 12px;
+    font-size: 11.5px;
+  }
+
+  /* Enemy general's unique skill, shown while the boss is selected */
+  .boss-skill-row {
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: #fbcfe8;
+  }
+
+  /* Enemy intent prediction, shown while an enemy is tapped (threat view) */
+  .intent-row {
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: #fdba74;
+  }
+  .intent-row.danger { color: #fca5a5; }
+
+  /* First-time tutorial tip (chapters 1-3): a small card over the field,
+     shown once per chapter after sortie; tap anywhere on it to close. */
+  #tutorial-tip {
+    display: none;
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(364px, calc(100% - 16px));
+    z-index: 15;
+    background: rgba(17, 26, 46, 0.94);
+    border: 1.5px solid var(--gold);
+    border-radius: 10px;
+    padding: 9px 34px 9px 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.62);
+    cursor: pointer;
+  }
+
+  #tutorial-tip.show { display: block; }
+
+  .tutorial-title {
+    margin: 0 0 3px;
+    font-size: 11px;
+    font-weight: 900;
+    letter-spacing: 0.06em;
+    color: var(--gold-light);
+  }
+
+  .tutorial-body {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.55;
+    color: var(--text-main);
+    white-space: pre-line;
+  }
+
+  #btn-tutorial-close {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  /* Chapter Select & Result Overlays */
+  .overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 13, 25, 0.86);
+    z-index: 30;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+
+  .overlay.show { display: flex; }
+
+  .modal-card {
+    background: var(--navy-panel);
+    border: 2px solid var(--gold);
+    border-radius: 12px;
+    padding: 14px 16px;
+    text-align: center;
+    max-width: 320px;
+    width: 100%;
+    max-height: 88dvh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.72);
+  }
+
+  .modal-title {
+    font-size: 18px;
+    font-weight: 900;
+    color: var(--gold-light);
+    margin: 0 0 6px;
+  }
+
+  .modal-desc {
+    font-size: 11.5px;
+    color: var(--text-sub);
+    margin: 0 0 12px;
+    line-height: 1.45;
+    white-space: pre-line;
+  }
+
+  .chapter-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .chapter-opt {
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1.5px solid #3c517a;
+    background: #182640;
+    color: var(--text-main);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .chapter-opt.active {
+    border-color: var(--gold);
+    background: #24375a;
+  }
+
+  .chapter-opt b {
+    color: var(--gold-light);
+    font-size: 12px;
+  }
+
+  .chapter-opt span {
+    color: var(--text-sub);
+    font-size: 9.5px;
+    line-height: 1.3;
+  }
+
+  .modal-btns {
+    display: flex;
+    gap: 6px;
+  }
+
+  .modal-btns button {
+    flex: 1;
+    padding: 8px 8px;
+    font-size: 11.5px;
+  }
+
+  /* Scenario overlay: synopsis + short dialogue (tap to advance) */
+  #story-overlay {
+    z-index: 35;
+    background: rgba(8, 13, 25, 0.72);
+    align-items: flex-end;
+    cursor: pointer;
+    padding-bottom: max(18px, env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+  }
+
+  #btn-story-skip {
+    position: absolute;
+    top: max(14px, env(safe-area-inset-top, 0px));
+    right: 14px;
+    padding: 7px 14px;
+    font-size: 12px;
+    border-radius: 999px;
+    background: rgba(24, 38, 64, 0.9);
+  }
+
+  .story-card {
+    background: var(--navy-panel);
+    border: 2px solid var(--gold);
+    border-radius: 12px;
+    padding: 16px 18px 14px;
+    max-width: 420px;
+    width: 100%;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.72);
+  }
+
+  .story-title {
+    font-size: 17px;
+    font-weight: 900;
+    color: var(--gold-light);
+    margin: 0 0 8px;
+    text-align: center;
+    letter-spacing: 0.04em;
+  }
+
+  .story-synopsis {
+    font-size: 13px;
+    color: var(--text-main);
+    line-height: 1.75;
+    margin: 0;
+  }
+
+  .story-talk {
+    margin-top: 12px;
+    border-top: 1px solid #3c517a;
+    padding-top: 12px;
+    min-height: 74px;
+  }
+
+  .story-speaker {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 800;
+    color: #dbeafe;
+    background: #1d4ed8;
+    border: 1px solid #93c5fd;
+    border-radius: 999px;
+    padding: 2px 12px;
+    margin-bottom: 7px;
+  }
+
+  .story-speaker.enemy {
+    color: #fee2e2;
+    background: #b91c1c;
+    border-color: #fca5a5;
+  }
+
+  .story-line {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #fff8e1;
+    line-height: 1.65;
+    margin: 0;
+  }
+
+  .story-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 10px;
+    min-height: 14px;
+  }
+
+  .story-dots {
+    display: flex;
+    gap: 5px;
+  }
+
+  .story-dots i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3c517a;
+  }
+
+  .story-dots i.on { background: var(--gold); }
+
+  .story-next {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--gold-light);
+    animation: story-blink 1.1s ease-in-out infinite;
+  }
+
+  @keyframes story-blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .story-next { animation: none; }
+  }
+
+  /* Full-reset confirmation (above the chapter select it is opened from) */
+  #confirm-overlay { z-index: 40; }
+
+  #btn-confirm-reset {
+    background: linear-gradient(180deg, #e04848 0%, #a32020 100%);
+    border-color: #ffb8b8;
+    color: #fff;
+    font-weight: 800;
+  }
+
+  /* Opening title screen (below chapter/result overlays, above the board) */
+  #title-overlay {
+    z-index: 20;
+    /* Title art data URI lives in [1] ASSETS and is applied by init(). */
+    background-color: var(--navy-dark);
+    background-image:
+      radial-gradient(ellipse 95% 60% at 50% 42%, rgba(9, 15, 28, 0.42), rgba(9, 15, 28, 0) 72%),
+      linear-gradient(180deg, rgba(9, 15, 28, 0.62) 0%, rgba(9, 15, 28, 0.48) 42%, rgba(9, 15, 28, 0.78) 100%);
+    background-position: center 42%;
+    background-size: cover;
+    background-repeat: no-repeat;
+    cursor: pointer;
+  }
+
+  .title-inner {
+    text-align: center;
+    padding: 24px 18px;
+    max-width: 340px;
+    width: 100%;
+  }
+
+  .title-rule {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--gold);
+    font-size: 11px;
+    margin: 0 auto 14px;
+    max-width: 260px;
+  }
+
+  .title-rule::before,
+  .title-rule::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, var(--gold));
+  }
+
+  .title-rule::after {
+    background: linear-gradient(90deg, var(--gold), transparent);
+  }
+
+  .game-title {
+    margin: 0;
+    font-size: 34px;
+    font-weight: 900;
+    letter-spacing: 0.08em;
+    color: var(--gold-light);
+    text-shadow: 0 2px 14px rgba(212, 175, 55, 0.35);
+    white-space: nowrap;
+  }
+
+  .title-sub {
+    margin: 10px 0 0;
+    font-size: 11px;
+    letter-spacing: 0.22em;
+    color: var(--text-sub);
+  }
+
+  .title-btns {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    margin-top: 34px;
+  }
+
+  .title-btns button {
+    width: 220px;
+    padding: 11px 8px;
+    font-size: 14px;
+    border-radius: 7px;
+  }
+
+  #btn-bgm-title {
+    width: auto;
+    min-width: 98px;
+    padding: 7px 10px;
+    font-size: 11px;
+  }
+
+  #btn-bgm-title.off {
+    background: #1a2233;
+    border-color: #5b6b84;
+    color: #93a3ba;
+  }
+
+  .title-prompt {
+    margin: 22px 0 0;
+    font-size: 12px;
+    font-weight: 700;
+    color: #ffe8a3;
+    min-height: 1.4em;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.9);
+  }
+
+  .title-sub {
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="head-left">
+      <span id="turn-badge" class="phase-badge">T1 味方</span>
+      <span id="chapter-title" class="chapter-title">第1章 平原の遭遇戦</span>
+      <span id="alive-badge" class="alive-badge">青5 赤4</span>
+    </div>
+    <div class="head-btns">
+      <button id="btn-bgm" title="BGMのオン／オフ" aria-label="BGMのオン／オフ" aria-pressed="true">BGM ON</button>
+      <button id="btn-chapters">章選択</button>
+      <button id="btn-reset">リセット</button>
+      <button id="btn-cancel" class="undo-btn" title="一つ前の行動をキャンセル" disabled>↩キャンセル</button>
+      <button id="btn-end" class="primary">終了</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="canvas-wrap">
+      <canvas id="game-canvas"></canvas>
+    </div>
+    <div id="tutorial-tip" role="status">
+      <p id="tutorial-title" class="tutorial-title"></p>
+      <p id="tutorial-body" class="tutorial-body"></p>
+      <button id="btn-tutorial-close" aria-label="チュートリアルを閉じる">×</button>
+    </div>
+  </main>
+
+  <footer>
+    <div id="info-bar">
+      <div class="hint">連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有</div>
+    </div>
+    <div id="debug-bar" aria-label="デバッグ用レベル変更">
+      <span class="debug-label">DEBUG</span>
+      <span id="debug-target" class="debug-target">味方を選択</span>
+      <button id="btn-debug-lv-down" class="debug-btn" title="DEBUG: 選択中の味方のレベルを1下げる" disabled>Lv-</button>
+      <button id="btn-debug-lv-up" class="debug-btn" title="DEBUG: 選択中の味方のレベルを1上げる" disabled>Lv+</button>
+    </div>
+  </footer>
+
+  <!-- Opening Title Screen -->
+  <div id="title-overlay" class="overlay show">
+    <div class="title-inner">
+      <div class="title-rule">◆</div>
+      <h1 class="game-title">戦術SRPG（仮）</h1>
+      <p class="title-sub">BEYOND THE SACRED GATE</p>
+      <div class="title-btns">
+        <button id="btn-title-start" class="primary">ゲーム開始</button>
+        <button id="btn-title-chapters">章選択</button>
+        <button id="btn-bgm-title" title="BGMのオン／オフ" aria-label="BGMのオン／オフ" aria-pressed="true">BGM ON</button>
+      </div>
+      <p id="title-prompt" class="title-prompt">タップするとタイトル曲が流れます</p>
+    </div>
+  </div>
+
+  <!-- Chapter Select Overlay (All 6 Chapters) -->
+  <div id="sortie-overlay" class="overlay" style="z-index:28">
+    <div class="modal-card">
+      <h2 class="modal-title">出撃メンバー選択</h2>
+      <p id="sortie-info" class="modal-desc"></p>
+      <div id="sortie-list" class="chapter-list"></div>
+      <div class="modal-btns"><button id="btn-sortie-back">章選択</button><button id="btn-sortie-place" title="初期配置を入れ替えてから出撃">配置</button><button id="btn-sortie-go" class="primary">出撃</button></div>
+    </div>
+  </div>
+
+  <div id="chapter-overlay" class="overlay">
+    <div class="modal-card">
+      <h2 class="modal-title">章を選択</h2>
+      <div id="chapter-list" class="chapter-list"></div>
+      <div class="modal-btns">
+        <button id="btn-se">効果音</button>
+        <button id="btn-full-reset">Lv初期化</button>
+        <button id="btn-close-chapters" class="primary">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Reset Confirmation (in-game dialog; native dialogs are blocked in the Space sandbox) -->
+  <div id="confirm-overlay" class="overlay">
+    <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
+      <h2 id="confirm-title" class="modal-title">全リセット</h2>
+      <p id="confirm-desc" class="modal-desc">セーブデータを消して最初から始めますか？</p>
+      <div class="modal-btns">
+        <button id="btn-confirm-cancel">やめる</button>
+        <button id="btn-confirm-reset">消して最初から</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Victory / Defeat Overlay -->
+  <div id="result-overlay" class="overlay">
+    <div class="modal-card">
+      <h2 id="result-title" class="modal-title">章クリア！</h2>
+      <p id="result-desc" class="modal-desc">敵部隊を撃破しました！</p>
+      <div class="modal-btns">
+        <button id="btn-res-chapters">章選択</button>
+        <button id="btn-retry">もう一度</button>
+        <button id="btn-next" class="primary">次の章へ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scenario Overlay: synopsis + dialogue, tap to advance -->
+  <div id="story-overlay" class="overlay">
+    <button id="btn-story-skip">スキップ ≫</button>
+    <div class="story-card">
+      <h2 id="story-title" class="story-title"></h2>
+      <p id="story-synopsis" class="story-synopsis"></p>
+      <div id="story-talk" class="story-talk">
+        <span id="story-speaker" class="story-speaker"></span>
+        <p id="story-line" class="story-line"></p>
+      </div>
+      <div class="story-foot">
+        <span id="story-dots" class="story-dots"></span>
+        <span class="story-next">▼ タップで進む</span>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  // =====================================================================
+  // ARCHITECTURE / 将来のファイル分割境界
+  // This game still ships as one self-contained HTML file. The script is
+  // nevertheless laid out in the order it will be split into source files:
+  //   [1] ASSETS        data URIs only (sprites / fields / BGM)
+  //   [2] CHAPTER DATA  chapter, unit, skill, tutorial and reward data
+  //   [3] BATTLE LOGIC  state, rules, combat, enemy AI and save data
+  //   [4] UI / SCREEN   DOM, canvas rendering, input, audio and overlays
+  //   [5] DEV TOOLS     ?debug=1 controls and ?test=1 self-tests
+  // Keep new code inside its section; cross-section calls go through the
+  // named functions below so a later src/ split stays mechanical.
+  // =====================================================================
+  var QUERY_PARAMS = null;
+  try { QUERY_PARAMS = new URLSearchParams(window.location.search); } catch (e) {}
+  var DEBUG_MODE = !!(QUERY_PARAMS && QUERY_PARAMS.get('debug') === '1');
+  var TEST_MODE = !!(QUERY_PARAMS && QUERY_PARAMS.get('test') === '1');
+
+  // ==================== Constants & Logical Battlefield ====================
+  var FW = 390;
+  var FH = 680;
+  var RAY_COUNT = 36;        // 10-degree intervals
+  var RAY_STEP = 6;          // Fixed outward raycast step
+  var DOUBLE_TAP_MS = 350;   // Double-tap window
+  var AI_STEP_MS = 450;      // Enemy AI action delay
+  var MOVE_LOCK_MIN_DIST = 6; // Dragging at least this far and releasing locks the unit's movement for the turn
+
+  // =====================================================================

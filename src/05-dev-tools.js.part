@@ -1,0 +1,840 @@
+  // [5] DEV TOOLS — 開発用（通常プレイでは無効）
+  // Future files: src/dev/debug.js, tests/self-test.js.
+  // =====================================================================
+
+  // ==================== Debug: level up/down buttons ====================
+  // Recalculate a player unit's stats from UNIT_BASE at its current level,
+  // using the same growth as awardExp (+3 HP / +2 ATK / +1 DEF per level)
+  // and the same Lv3 promotion rule. Crossing Lv3 in either direction
+  // promotes/demotes (name, icon, move/range/radius/DEF all revert).
+  // Current HP shifts by the max-HP delta, clamped to 1..maxHp while alive.
+  function recalcPlayerStats(unit) {
+    var base = UNIT_BASE[unit.cls];
+    if (!base) return;
+    var oldMaxHp = unit.maxHp;
+    var bonusLv = Math.max(0, unit.lv - 1);
+    unit.promoted = unit.lv >= 3 && !!CLASS_CHANGES[unit.cls];
+    unit.name = base.name;
+    unit.icon = base.icon;
+    unit.maxHp = base.hp + bonusLv * 3;
+    unit.atk = base.atk + bonusLv * 2;
+    unit.def = base.def + bonusLv;
+    unit.moveBudget = base.moveBudget;
+    unit.atkR = base.atkR;
+    unit.radius = base.radius;
+    if (unit.promoted) applyPromotionStats(unit);
+    if (unit.hp > 0) {
+      unit.hp = Math.max(1, Math.min(unit.maxHp, unit.hp + (unit.maxHp - oldMaxHp)));
+    } else if (unit.hp > unit.maxHp) {
+      unit.hp = unit.maxHp;
+    }
+    if (unit.lv >= MAX_LV) unit.exp = 0;
+  }
+
+  // Change one player unit's level by delta (clamped to 1..MAX_LV).
+  // playerProgress is updated too, so the debug level is what the
+  // chapter-clear save stores. Returns false when clamped (no change).
+  function debugChangeLevel(unit, delta) {
+    if (!unit || unit.team !== 'player') return false;
+    var newLv = Math.max(1, Math.min(MAX_LV, unit.lv + delta));
+    if (newLv === unit.lv) return false;
+    unit.lv = newLv;
+    recalcPlayerStats(unit);
+    var prev = playerProgress[unit.cls] || {};
+    var entry = { lv: unit.lv, exp: unit.exp, promoted: !!unit.promoted };
+    if ('injured' in prev) entry.injured = prev.injured;
+    playerProgress[unit.cls] = entry;
+    return true;
+  }
+
+  var debugSyncCache = '';
+  function syncDebugLvButtons() {
+    if (!DEBUG_MODE) return;
+    var down = document.getElementById('btn-debug-lv-down');
+    var up = document.getElementById('btn-debug-lv-up');
+    var label = document.getElementById('debug-target');
+    if (!down || !up || !label) return;
+    var u = (selected && selected.team === 'player' && selected.hp > 0) ? selected : null;
+    var key = u ? (u.id + ':' + u.lv + ':' + (isDragging ? 1 : 0)) : 'none';
+    if (key === debugSyncCache) return;
+    debugSyncCache = key;
+    down.disabled = !u || isDragging || u.lv <= 1;
+    up.disabled = !u || isDragging || u.lv >= MAX_LV;
+    label.textContent = u ? plateName(u) + ' Lv' + u.lv : '味方を選択';
+  }
+
+  function onDebugLevelButton(delta) {
+    if (!DEBUG_MODE || !selected || selected.team !== 'player' || selected.hp <= 0 || isDragging) return;
+    if (!debugChangeLevel(selected, delta)) {
+      syncDebugLvButtons();
+      return;
+    }
+    // Move budget / attack range may have changed (promotion boundary):
+    // refresh the move polygon, support/focus maps and target lock.
+    if (rayCache) {
+      var origin = (selected.moved && selected.moveOrigin) ? selected.moveOrigin : selected;
+      rayCache = computeRayCache(selected, origin.x, origin.y);
+    }
+    updateAllMaps();
+    targetsInRange = findTargetsInRange(selected);
+    lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+    showPopups([{
+      x: selected.x, y: selected.y - selected.radius - 26,
+      text: 'DEBUG Lv' + selected.lv, color: '#f9a8d4', size: 14
+    }], {}, 900);
+    updateInfoBar();
+    render();
+    syncDebugLvButtons();
+    saveResume();
+  }
+
+
+
+  // ==================== Self-tests (?test=1 only) ====================
+  // Deterministic checks for the core rules and save formats. Normal
+  // startup never runs these. The whole game state and every storage key
+  // the tests touch are snapshotted first and restored afterwards, so
+  // opening ?test=1 cannot damage a real save or suspended battle.
+  function runSelfTests() {
+    var storageKeys = [SAVE_KEY, RESUME_KEY, STAR_KEY, TUTORIAL_KEY,
+      HARD_KEY, SE_KEY, BGM_STORAGE_KEY];
+    var overlayIds = ['title-overlay', 'sortie-overlay', 'chapter-overlay',
+      'result-overlay', 'story-overlay', 'tutorial-tip', 'confirm-overlay'];
+    var savedStorage = {};
+    storageKeys.forEach(function (key) {
+      try { savedStorage[key] = window.localStorage.getItem(key); }
+      catch (e) { savedStorage[key] = null; }
+    });
+    var savedOverlays = {};
+    overlayIds.forEach(function (id) {
+      var el = document.getElementById(id);
+      savedOverlays[id] = !!(el && el.classList.contains('show'));
+    });
+    var saved = {
+      chapter: currentChapterIdx,
+      terrains: terrains,
+      bases: bases,
+      turn: turn,
+      phase: phase,
+      units: clonePlain(units),
+      selectedId: selected ? selected.id : null,
+      sortie: sortie.slice(),
+      baseStock: clonePlain(baseStock),
+      playerProgress: clonePlain(playerProgress),
+      committedProgress: committedProgress ? clonePlain(committedProgress) : null,
+      undoStack: clonePlain(undoStack),
+      battleActive: battleActive,
+      resumeLoaded: resumeLoaded,
+      placing: placing,
+      placeSelId: placeSel ? placeSel.id : null,
+      placeStart: clonePlain(placeStart),
+      lastLvMsg: lastLvMsg,
+      threatIds: clonePlain(threatIds),
+      storyState: storyState,
+      sortieCap: SORTIE_CAP,
+      seOn: seOn,
+      titleStartText: document.getElementById('btn-title-start').textContent,
+      infoHtml: document.getElementById('info-bar').innerHTML
+    };
+
+    var results = [];
+    function assert(cond, message) {
+      if (!cond) throw new Error(message || 'assertion failed');
+    }
+    function assertEq(actual, expected, message) {
+      if (actual !== expected) {
+        throw new Error((message || 'value') + ': expected ' + expected + ', got ' + actual);
+      }
+    }
+    function test(name, fn) {
+      try {
+        fn();
+        results.push({ name: name, ok: true });
+      } catch (e) {
+        results.push({ name: name, ok: false, error: String(e && e.message || e) });
+      }
+    }
+    function setBoard(chapterIdx, boardUnits, opts) {
+      opts = opts || {};
+      currentChapterIdx = chapterIdx;
+      terrains = opts.terrains || CHAPTERS[chapterIdx].terrains;
+      bases = CHAPTERS[chapterIdx].bases;
+      units = boardUnits;
+      turn = opts.turn || 1;
+      phase = 'player';
+      selected = null;
+      placing = false;
+      battleActive = true;
+      resumeLoaded = false;
+      sortie = opts.sortie || boardUnits.filter(function (u) {
+        return u.team === 'player';
+      }).map(function (u) { return u.cls; });
+      baseStock = opts.baseStock || {
+        player: CHAPTERS[chapterIdx].stock[0],
+        enemy: CHAPTERS[chapterIdx].stock[1]
+      };
+      syncBaseStock('player');
+      syncBaseStock('enemy');
+      undoStack = [];
+      updateAllMaps();
+    }
+    function unit(id, team, cls, x, y, overrides) {
+      var u = makeUnit(id, team, cls, x, y);
+      if (overrides) {
+        Object.keys(overrides).forEach(function (key) { u[key] = overrides[key]; });
+      }
+      return u;
+    }
+
+    try {
+      seOn = false;
+      resetPlayerProgress();
+
+      test('ダメージ計算（通常）', function () {
+        setBoard(0, [unit('p1', 'player', 'soldier', 100, 500),
+                     unit('e1', 'enemy', 'soldier', 100, 300)], { terrains: [] });
+        supportMap = {};
+        var res = calcDamage(units[0], units[1]);
+        assertEq(res.dmg, 4, 'soldier vs soldier');
+        assert(!res.effective, 'soldier matchup must not be effective');
+      });
+
+      test('特効：術→鎧（守無視・1.5倍）', function () {
+        setBoard(0, [unit('p1', 'player', 'mage', 100, 500),
+                     unit('e1', 'enemy', 'armor', 100, 300)], { terrains: [] });
+        supportMap = {};
+        var res = calcDamage(units[0], units[1]);
+        assert(res.effective, 'mage vs armor must be effective');
+        assertEq(res.dmg, 17, 'mage damage ignores DEF');
+      });
+
+      test('特効：弓→竜（昇格時1.8倍）', function () {
+        setBoard(0, [unit('p1', 'player', 'archer', 100, 500, { atk: 12, promoted: true }),
+                     unit('e1', 'enemy', 'dragon', 100, 300)], { terrains: [] });
+        supportMap = {};
+        assert(isEffective(units[0], units[1]), 'archer vs dragon must be effective');
+        assertEq(calcDamage(units[0], units[1]).dmg, 9, 'promoted archer multiplier');
+      });
+
+      test('特効表（鎧→騎・騎→術/弓）', function () {
+        var armor = unit('p1', 'player', 'armor', 0, 0);
+        var knight = unit('e1', 'enemy', 'knight', 0, 0);
+        var mage = unit('e2', 'enemy', 'mage', 0, 0);
+        var archer = unit('e3', 'enemy', 'archer', 0, 0);
+        assert(isEffective(armor, knight), 'armor vs knight');
+        assert(isEffective(knight, mage), 'knight vs mage');
+        assert(isEffective(knight, archer), 'knight vs archer');
+        assert(!isEffective(mage, knight), 'mage vs knight is not effective');
+      });
+
+      test('ダメージ計算（地形・連携・号令）', function () {
+        var atk = unit('p1', 'player', 'soldier', 100, 500, { buffAtk: 2 });
+        var def = unit('e1', 'enemy', 'soldier', 195, 300, { buffDef: 1 });
+        setBoard(0, [atk, def], { terrains: [{ type: 'fort', x: 195, y: 300, r: 40 }] });
+        supportMap = {
+          p1: { count: 2, rawCount: 2, isMax: true, atkMult: 1.3, atkPct: 30, defBonus: 2, links: [] },
+          e1: { count: 2, rawCount: 2, isMax: true, atkMult: 1.3, atkPct: 30, defBonus: 2, links: [] }
+        };
+        assertEq(calcDamage(atk, def).dmg, 3, 'terrain/support/buff damage');
+      });
+
+      test('連携上限（攻+30%・守+2）', function () {
+        setBoard(0, [
+          unit('p1', 'player', 'soldier', 195, 400),
+          unit('p2', 'player', 'knight', 170, 430),
+          unit('p3', 'player', 'armor', 220, 430),
+          unit('p4', 'player', 'mage', 195, 460),
+          unit('e1', 'enemy', 'soldier', 195, 150)
+        ], { terrains: [] });
+        var sup = getSupportInfo(units[0]);
+        assertEq(sup.count, 2, 'support stacks cap');
+        assertEq(sup.atkMult, 1.3, 'support ATK cap');
+        assertEq(sup.defBonus, 2, 'support DEF cap');
+      });
+
+      test('ZOC進入・離脱・飛行無効', function () {
+        var holder = unit('p1', 'player', 'armor', 195, 340);
+        var mover = unit('e1', 'enemy', 'soldier', 195, 220);
+        var dragon = unit('e2', 'enemy', 'dragon', 195, 220);
+        setBoard(0, [holder, mover, dragon], { terrains: [] });
+        assert(entersZoc(mover, 195, 220, 195, 300), 'moving into ZOC stops');
+        assert(!entersZoc(mover, 195, 300, 195, 220), 'moving away is allowed');
+        assert(!entersZoc(dragon, 195, 220, 195, 300), 'dragon ignores ZOC');
+        assertEq(zocStopDist(mover, holder), 60, 'ZOC stop distance');
+      });
+
+      test('移動範囲がZOCで止まる', function () {
+        var holder = unit('p1', 'player', 'armor', 195, 340);
+        var mover = unit('e1', 'enemy', 'soldier', 195, 220);
+        setBoard(0, [holder, mover], { terrains: [] });
+        var cache = computeRayCache(mover, mover.x, mover.y);
+        assert(cache.radii[9] >= 54 && cache.radii[9] <= 66,
+          'downward ray should stop at ZOC, got ' + cache.radii[9]);
+      });
+
+      test('封鎖判定（橋出口で水辺と接続）', function () {
+        setBoard(2, [
+          unit('p1', 'player', 'giant', 122, 410),
+          unit('p2', 'player', 'armor', 195, 410),
+          unit('e1', 'enemy', 'knight', 122, 220)
+        ]);
+        var bl = blockadeLinks();
+        assert(bl.hasLink, 'blockade should have a link');
+        assert(bl.pairs.length >= 1, 'allies should link to each other');
+        assert(bl.barriers.length >= 2, 'giant should link to both river banks');
+        assert(bl.nodes[0].linked, 'giant node should be linked');
+      });
+
+      test('封鎖判定（離れていれば未接続）', function () {
+        setBoard(2, [
+          unit('p1', 'player', 'giant', 122, 476),
+          unit('e1', 'enemy', 'knight', 122, 220)
+        ]);
+        var bl = blockadeLinks();
+        assert(!bl.hasLink, 'initial giant position must not seal the bridge');
+        assertEq(bl.barriers.length, 0, 'barrier links');
+      });
+
+      test('敵意図予測（孤立した味方を攻撃）', function () {
+        var enemy = unit('e1', 'enemy', 'knight', 195, 300);
+        var mage = unit('p1', 'player', 'mage', 195, 390);
+        var soldier = unit('p2', 'player', 'soldier', 60, 610);
+        setBoard(0, [mage, soldier, enemy], { terrains: [] });
+        var intent = evaluateEnemyIntent(enemy);
+        assert(intent, 'intent exists');
+        assertEq(intent.kind, 'attack', 'intent kind');
+        assert(intent.target === mage, 'intent targets isolated mage');
+        assert(intent.canHit, 'intent can hit');
+      });
+
+      test('敵意図予測（集中攻撃）', function () {
+        var mage = unit('p1', 'player', 'mage', 195, 360);
+        var e1 = unit('e1', 'enemy', 'soldier', 170, 330);
+        var e2 = unit('e2', 'enemy', 'knight', 220, 330);
+        setBoard(0, [mage, e1, e2], { terrains: [] });
+        var intent = evaluateEnemyIntent(e1);
+        assertEq(intent.kind, 'focus', 'focus intent');
+        assertEq(intent.focusCount, 2, 'focus count');
+        assert(intent.target === mage, 'focus target');
+      });
+
+      test('敵意図予測（負傷撤退）', function () {
+        var enemy = unit('e1', 'enemy', 'soldier', 195, 300,
+          { hp: 5, maxHp: 20, baseHealLeft: 1 });
+        var player = unit('p1', 'player', 'knight', 195, 430);
+        setBoard(0, [player, enemy], { terrains: [], baseStock: { player: 3, enemy: 1 } });
+        enemy.baseHealLeft = 1;
+        var intent = evaluateEnemyIntent(enemy);
+        assertEq(intent.kind, 'retreat', 'retreat intent');
+        assert(intent.y < enemy.y, 'retreat moves toward enemy base');
+      });
+
+      test('敵意図予測（封鎖線で拠点侵入を阻止）', function () {
+        var giant = unit('p1', 'player', 'giant', 195, 430);
+        var mage = unit('p2', 'player', 'mage', 195, 560);
+        var enemy = unit('e1', 'enemy', 'knight', 195, 300);
+        setBoard(8, [giant, mage, enemy]);
+        var intent = evaluateEnemyIntent(enemy);
+        assert(intent, 'intent exists');
+        assert(!intent.breach, 'enemy must not breach through blockade');
+        assert(intent.stoppedBy.indexOf(giant) >= 0, 'giant stops the enemy');
+      });
+
+      test('星評価（目標ターン内・全員生存）', function () {
+        resetPlayerProgress();
+        setBoard(0, [
+          unit('p1', 'player', 'giant', 100, 560), unit('p2', 'player', 'knight', 150, 560),
+          unit('p3', 'player', 'soldier', 200, 560), unit('p4', 'player', 'archer', 250, 560),
+          unit('p5', 'player', 'mage', 300, 560), unit('e1', 'enemy', 'soldier', 195, 150)
+        ], { turn: 5, sortie: ['giant', 'knight', 'soldier', 'archer', 'mage'] });
+        assertEq(calculateStars().count, 3, 'three stars');
+      });
+
+      test('星評価（目標超過・戦闘不能あり）', function () {
+        resetPlayerProgress();
+        setBoard(0, [
+          unit('p1', 'player', 'giant', 100, 560), unit('p2', 'player', 'knight', 150, 560),
+          unit('p3', 'player', 'soldier', 200, 560), unit('p4', 'player', 'archer', 250, 560),
+          unit('e1', 'enemy', 'soldier', 195, 150)
+        ], { turn: 6, sortie: ['giant', 'knight', 'soldier', 'archer', 'mage'] });
+        assertEq(calculateStars().count, 1, 'one star');
+      });
+
+      test('星評価（防衛章は撃破数）', function () {
+        resetPlayerProgress();
+        var players = [
+          unit('p1', 'player', 'giant', 100, 560), unit('p2', 'player', 'knight', 150, 560),
+          unit('p3', 'player', 'soldier', 200, 560), unit('p4', 'player', 'archer', 250, 560),
+          unit('p5', 'player', 'mage', 300, 560)
+        ];
+        setBoard(2, players.concat([
+          unit('e1', 'enemy', 'armor', 122, 240), unit('e2', 'enemy', 'armor', 268, 232),
+          unit('e3', 'enemy', 'mage', 112, 148)
+        ]), { turn: 7, sortie: ['giant', 'knight', 'soldier', 'archer', 'mage'] });
+        assert(calculateStars().bonus, 'two kills earns defend bonus');
+        assertEq(calculateStars().count, 3, 'defend three stars');
+      });
+
+      test('星・負傷の確定保存', function () {
+        resetPlayerProgress();
+        window.localStorage.setItem(STAR_KEY, JSON.stringify({ 0: 1 }));
+        setBoard(0, [unit('p2', 'player', 'knight', 150, 560),
+                     unit('e1', 'enemy', 'soldier', 195, 150)],
+          { turn: 6, sortie: ['knight', 'mage'] });
+        assertEq(settleBattle(), '★☆☆', 'settled stars');
+        assertEq(readStars()[0], 1, 'stored stars keep best');
+        assert(playerProgress.mage.injured, 'fallen member is injured');
+        assert(!playerProgress.knight.injured, 'survivor is not injured');
+      });
+
+      test('既存セーブ形式の互換', function () {
+        committedProgress = {
+          knight: { lv: 4, exp: 20, promoted: true },
+          mage: { lv: 3, exp: 0, promoted: true, injured: true }
+        };
+        writeSave(3);
+        var raw = JSON.parse(window.localStorage.getItem(SAVE_KEY));
+        assertEq(Object.keys(raw).sort().join(','), 'chapter,progress', 'save keys');
+        var loaded = readSave();
+        assertEq(loaded.chapter, 3, 'save chapter');
+        assertEq(loaded.progress.knight.lv, 4, 'save progress');
+      });
+
+      test('中断セーブ往復（保存→JSON→復元）', function () {
+        resetPlayerProgress();
+        window.localStorage.setItem(STAR_KEY, JSON.stringify({ 2: 2, 11: 3 }));
+        window.localStorage.setItem(HARD_KEY, 'on');
+        var giant = unit('p1', 'player', 'giant', 122, 410, {
+          lv: 4, exp: 35, hp: 31, maxHp: 49, atk: 20, def: 11,
+          acted: true, moved: true, moveOrigin: { x: 122, y: 476 },
+          skillUses: 1, skillUsed: true
+        });
+        var armor = unit('p6', 'player', 'armor', 195, 430, {
+          lv: 3, exp: 10, promoted: true, hp: 24, guarding: true,
+          buffAtk: 2, buffDef: 2
+        });
+        var foe = unit('e1', 'enemy', 'armor', 122, 300, {
+          lv: 3, hp: 12, retreating: true, bossSkillUsed: true
+        });
+        playerProgress.giant = { lv: 4, exp: 35, promoted: false };
+        playerProgress.armor = { lv: 3, exp: 10, promoted: true };
+        playerProgress.mage = { lv: 2, exp: 40, promoted: false };
+        committedProgress = clonePlain(playerProgress);
+        committedProgress.giant = { lv: 3, exp: 80, promoted: false };
+        setBoard(2, [giant, armor, foe], {
+          turn: 4, sortie: ['giant', 'armor', 'mage'],
+          baseStock: { player: 2, enemy: 0 }
+        });
+        undoStack = [{ label: '移動', units: clonePlain(units), turn: 4,
+          playerProgress: clonePlain(playerProgress), lastLvMsg: null }];
+        lastLvMsg = 'テスト';
+        var data = serializeResumeState();
+        assert(data, 'serialize resume');
+        assertEq(data.stars[2], 2, 'stars included');
+        assert(data.hard, 'hard mode included');
+        var roundTrip = JSON.parse(JSON.stringify(data));
+        assert(validateResumeState(roundTrip), 'validate round trip');
+
+        setBoard(0, [unit('p2', 'player', 'knight', 100, 560),
+                     unit('e9', 'enemy', 'soldier', 195, 150)], { turn: 1 });
+        assert(applyResumeState(roundTrip), 'apply resume');
+        assertEq(currentChapterIdx, 2, 'restored chapter');
+        assertEq(turn, 4, 'restored turn');
+        assertEq(units.length, 3, 'restored unit count');
+        assertEq(units[0].hp, 31, 'restored HP');
+        assertEq(units[0].lv, 4, 'restored level');
+        assert(units[0].acted && units[0].moved && units[0].skillUsed,
+          'restored acted/moved/skill');
+        assertEq(units[0].moveOrigin.y, 476, 'restored move origin');
+        assert(units[1].guarding && units[1].buffAtk === 2, 'restored guard/buff');
+        assert(units[2].retreating && units[2].bossSkillUsed, 'restored enemy flags');
+        assertEq(sortie.join(','), 'giant,armor,mage', 'restored sortie incl. fallen');
+        assertEq(baseStock.player, 2, 'restored player stock');
+        assertEq(baseStock.enemy, 0, 'restored enemy stock');
+        assertEq(playerProgress.giant.exp, 35, 'restored current progress');
+        assertEq(committedProgress.giant.lv, 3, 'restored committed progress');
+        assertEq(undoStack.length, 1, 'restored undo stack');
+      });
+
+      test('中断セーブの安全条件と不正データ拒否', function () {
+        resetPlayerProgress();
+        setBoard(0, [unit('p2', 'player', 'knight', 100, 560),
+                     unit('e1', 'enemy', 'soldier', 195, 150)], { turn: 2 });
+        assert(saveResume(), 'save at player phase');
+        assertEq(readResume().turn, 2, 'read resume');
+        phase = 'enemy';
+        assertEq(serializeResumeState(), null, 'no snapshot during enemy turn');
+        assert(!saveResume(), 'enemy-turn save refused');
+        assertEq(readResume().turn, 2, 'previous snapshot preserved');
+        phase = 'player';
+        placing = true;
+        assertEq(serializeResumeState(), null, 'no snapshot during placement');
+        placing = false;
+        var bad = serializeResumeState();
+        bad.version = 999;
+        assert(!validateResumeState(bad), 'unknown version rejected');
+        bad = serializeResumeState();
+        bad.units[1].id = bad.units[0].id;
+        assert(!validateResumeState(bad), 'duplicate unit id rejected');
+        clearResume();
+        assertEq(readResume(), null, 'clear resume');
+      });
+
+      test('経験値・Lv3昇格', function () {
+        resetPlayerProgress();
+        var knight = unit('p2', 'player', 'knight', 100, 560,
+          { lv: 2, exp: 90, hp: 25, maxHp: 25, atk: 12, def: 6 });
+        setBoard(0, [knight, unit('e1', 'enemy', 'soldier', 195, 150)], { terrains: [] });
+        var pops = [];
+        assert(awardExp(knight, 20, pops), 'level up');
+        assertEq(knight.lv, 3, 'level 3');
+        assert(knight.promoted, 'promoted');
+        assertEq(playerProgress.knight.lv, 3, 'progress updated');
+      });
+
+      test('拠点回復と物資消費', function () {
+        resetPlayerProgress();
+        var knight = unit('p2', 'player', 'knight', bases.player.x, bases.player.y, { hp: 10 });
+        setBoard(0, [knight, unit('e1', 'enemy', 'soldier', 195, 150)],
+          { baseStock: { player: 2, enemy: 2 } });
+        knight.x = bases.player.x;
+        knight.y = bases.player.y;
+        assertEq(applyBaseHealing('player'), 1, 'one healed');
+        assert(knight.hp > 10, 'HP recovered');
+        assertEq(baseStock.player, 1, 'stock consumed');
+        assertEq(knight.baseHealLeft, 1, 'unit stock synced');
+      });
+
+      test('かばう対象判定', function () {
+        var armor = unit('p6', 'player', 'armor', 180, 430, { guarding: true });
+        var mage = unit('p5', 'player', 'mage', 220, 430);
+        setBoard(0, [armor, mage, unit('e1', 'enemy', 'knight', 195, 300)], { terrains: [] });
+        assert(guardFor(mage) === armor, 'guard intercepts nearby ally');
+        mage.x = 350;
+        assert(guardFor(mage) === mage, 'guard does not reach far ally');
+      });
+
+      test('星報酬・高難度の反映', function () {
+        resetPlayerProgress();
+        window.localStorage.setItem(STAR_KEY,
+          JSON.stringify({ 0: 3, 1: 3, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3, 7: 3, 8: 3, 11: 3 }));
+        window.localStorage.setItem(HARD_KEY, 'on');
+        var player = unit('p2', 'player', 'knight', 100, 560);
+        var enemy = unit('e1', 'enemy', 'soldier', 195, 150);
+        var before = { hp: player.maxHp, atk: player.atk, def: player.def,
+          enemyHp: enemy.maxHp, enemyAtk: enemy.atk };
+        setBoard(0, [player, enemy], { terrains: [] });
+        applyStage4();
+        assertEq(SORTIE_CAP, 6, 'sortie cap reward');
+        assertEq(player.maxHp, before.hp + 3, 'HP reward');
+        assertEq(player.atk, before.atk + 1, 'ATK reward');
+        assertEq(player.def, before.def + 1, 'DEF reward');
+        assertEq(enemy.maxHp, Math.round(before.enemyHp * 1.25), 'hard HP');
+        assertEq(enemy.atk, before.enemyAtk + 2, 'hard ATK');
+      });
+
+      test('全12章データ回帰', function () {
+        assertEq(CHAPTERS.length, 12, 'chapter count');
+        CHAPTERS.forEach(function (ch, idx) {
+          assert(ch.title && ch.goal && ch.goal.type, 'chapter ' + idx + ' goal');
+          assert(Array.isArray(ch.stock) && ch.stock.length === 2, 'chapter ' + idx + ' stock');
+          assert(FIELD_BG_SRC[ch.bg], 'chapter ' + idx + ' background');
+          assert(Array.isArray(ch.terrains), 'chapter ' + idx + ' terrains');
+          resetPlayerProgress();
+          var created = ch.createUnits();
+          assert(created.filter(function (u) { return u.team === 'player'; }).length >= 5,
+            'chapter ' + idx + ' players');
+          assert(created.filter(function (u) { return u.team === 'enemy'; }).length >= 4,
+            'chapter ' + idx + ' enemies');
+        });
+      });
+
+      test('スキル・チュートリアル・報酬データ回帰', function () {
+        assertEq(Object.keys(SKILL_TEXT).length, 6, 'ally skills');
+        assert(BOSS_SKILLS['ヴォルネイ'] && BOSS_SKILLS['ジャルク'], 'boss skills');
+        assertEq(TUTORIALS.length, 3, 'tutorials');
+        assertEq(REWARDS.length, 5, 'rewards');
+        assertEq(TURN_GOALS.length, 12, 'turn goals');
+      });
+
+      test('全章の封鎖・敵意図スモーク回帰', function () {
+        CHAPTERS.forEach(function (ch, idx) {
+          resetPlayerProgress();
+          var created = ch.createUnits();
+          if (ch.lv && ch.lv > 1) {
+            created.forEach(function (u) {
+              if (u.team === 'enemy') u.lv = ch.lv;
+            });
+          }
+          setBoard(idx, created);
+          fillRoster();
+          updateAllMaps();
+          var bl = blockadeLinks();
+          assert(bl.nodes.length >= 5, 'chapter ' + idx + ' blockade nodes');
+          var enemy = units.filter(function (u) { return u.team === 'enemy'; })[0];
+          var intent = evaluateEnemyIntent(enemy);
+          assert(intent && isFinite(intent.x) && isFinite(intent.y),
+            'chapter ' + idx + ' enemy intent');
+        });
+      });
+
+      test('通常攻撃・反撃・経験値', function () {
+        resetPlayerProgress();
+        var knight = unit('p2', 'player', 'knight', 195, 360);
+        var foe = unit('e1', 'enemy', 'soldier', 195, 320);
+        setBoard(0, [knight, foe], { terrains: [] });
+        supportMap = {};
+        performAttack(knight, foe);
+        assert(knight.acted, 'attacker acted');
+        assert(foe.hp < foe.maxHp, 'target damaged');
+        assert(knight.hp < knight.maxHp, 'counterattack damaged attacker');
+        assertEq(knight.exp, EXP_ATTACK, 'attack EXP');
+      });
+
+      test('集中攻撃（連携倍率・参加者行動済み）', function () {
+        resetPlayerProgress();
+        var p1 = unit('p2', 'player', 'knight', 170, 360);
+        var p2 = unit('p3', 'player', 'soldier', 220, 360);
+        var foe = unit('e1', 'enemy', 'armor', 195, 320, { hp: 30, maxHp: 30 });
+        setBoard(0, [p1, p2, foe], { terrains: [] });
+        supportMap = {};
+        performFocusAttack(foe, [p1, p2]);
+        assert(p1.acted && p2.acted, 'participants acted');
+        assert(foe.hp < 30, 'focus target damaged');
+        assertEq(p1.exp, EXP_FOCUS, 'focus EXP');
+      });
+
+      test('固有スキル実行（大地砕き・号令・爆裂魔法）', function () {
+        resetPlayerProgress();
+        var giant = unit('p1', 'player', 'giant', 195, 400);
+        var foe1 = unit('e1', 'enemy', 'soldier', 195, 330);
+        var foe2 = unit('e2', 'enemy', 'archer', 240, 330);
+        setBoard(0, [giant, foe1, foe2], { terrains: [] });
+        var foe1Hp = foe1.hp, foe2Hp = foe2.hp, foe1Y = foe1.y;
+        performQuake(giant);
+        assert(giant.acted, 'quake consumes action');
+        assertEq(foe1.hp, foe1Hp - QUAKE_DMG, 'quake damage');
+        assertEq(foe2.hp, foe2Hp - QUAKE_DMG, 'quake area damage');
+        assert(foe1.y < foe1Y, 'quake knockback');
+
+        var soldier = unit('p3', 'player', 'soldier', 195, 430);
+        var mage = unit('p5', 'player', 'mage', 220, 450);
+        setBoard(0, [soldier, mage, unit('e3', 'enemy', 'knight', 195, 250)], { terrains: [] });
+        performRally(soldier);
+        assertEq(mage.buffAtk, RALLY_ATK, 'rally ATK');
+        assertEq(mage.buffDef, RALLY_DEF, 'rally DEF');
+
+        var target = unit('e4', 'enemy', 'armor', 195, 320);
+        var splash = unit('e5', 'enemy', 'soldier', 230, 320);
+        setBoard(0, [mage, target, splash], { terrains: [] });
+        supportMap = {};
+        var targetHp = target.hp, splashHp = splash.hp;
+        performBlast(mage, target);
+        assert(mage.acted, 'blast consumes action');
+        assert(target.hp < targetHp, 'blast main damage');
+        assert(splash.hp < splashHp, 'blast splash damage');
+      });
+
+      test('敵将固有スキル（戦吼・不屈）', function () {
+        resetPlayerProgress();
+        var boss = unit('e1', 'enemy', 'demon', 195, 300,
+          { charName: 'ヴォルネイ', hp: 20, maxHp: 48 });
+        var player = unit('p2', 'player', 'knight', 195, 390);
+        setBoard(5, [player, boss], { terrains: [] });
+        var hp = player.hp;
+        assert(tryBossSkill(), 'war cry fires');
+        assertEq(player.hp, hp - 4, 'war cry damage');
+        assert(boss.bossSkillUsed, 'war cry once');
+        assertEq(tryBossSkill(), null, 'war cry does not repeat');
+
+        boss = unit('e1', 'enemy', 'demon', 195, 300,
+          { charName: 'ジャルク', hp: 20, maxHp: 60, def: 10 });
+        setBoard(11, [player, boss], { terrains: [] });
+        assert(tryBossSkill(), 'indomitable fires');
+        assertEq(boss.hp, 32, 'indomitable heal');
+        assertEq(boss.def, 13, 'indomitable DEF');
+      });
+
+      test('配置入れ替え→戦闘開始で中断セーブ', function () {
+        resetPlayerProgress();
+        var p1 = unit('p1', 'player', 'giant', 140, 560);
+        var p2 = unit('p2', 'player', 'knight', 62, 592);
+        setBoard(0, [p1, p2, unit('e1', 'enemy', 'soldier', 195, 150)], { terrains: [] });
+        battleActive = false;
+        clearResume();
+        startPlacement();
+        var rect = canvas.getBoundingClientRect();
+        function tap(u) {
+          onPointerDown({
+            clientX: rect.left + u.x * rect.width / FW,
+            clientY: rect.top + u.y * rect.height / FH,
+            preventDefault: function () {}
+          });
+        }
+        tap(p1);
+        tap(p2);
+        assertEq(p1.x, 62, 'placement swap p1');
+        assertEq(p2.x, 140, 'placement swap p2');
+        finishPlacement();
+        assert(battleActive, 'battle active after placement');
+        assert(readResume(), 'resume saved after placement');
+      });
+
+      test('出撃選択・DEBUG非表示・チュートリアル', function () {
+        resetPlayerProgress();
+        SORTIE_CAP = 5;
+        window.localStorage.removeItem(TUTORIAL_KEY);
+        var roster = [
+          unit('p1', 'player', 'giant', 140, 560), unit('p2', 'player', 'knight', 62, 592),
+          unit('p3', 'player', 'soldier', 246, 578), unit('p4', 'player', 'archer', 326, 596),
+          unit('p5', 'player', 'mage', 195, 622), unit('p6', 'player', 'armor', 70, 525),
+          unit('e1', 'enemy', 'soldier', 195, 150)
+        ];
+        setBoard(0, roster, { terrains: [] });
+        battleActive = false;
+        clearResume();
+        openSortie();
+        var list = document.getElementById('sortie-list');
+        assertEq(list.children.length, 6, 'sortie rows');
+        var debugRows = 0;
+        list.children.forEach(function (row) {
+          row.children.forEach(function (child) {
+            if (child.className === 'sortie-debug') debugRows++;
+          });
+        });
+        assertEq(debugRows, DEBUG_MODE ? 6 : 0, 'sortie debug controls');
+        var info = document.getElementById('sortie-info').textContent;
+        assertEq(info.indexOf('DEBUG:') >= 0, DEBUG_MODE, 'sortie debug text');
+        document.getElementById('btn-sortie-go').onclick();
+        assert(battleActive, 'battle active after sortie');
+        assertEq(units.filter(function (u) { return u.team === 'player'; }).length, 5,
+          'sortie cost selects five');
+        assert(readResume(), 'resume saved after sortie');
+        assert(document.getElementById('tutorial-tip').classList.contains('show'),
+          'first tutorial shown');
+        hideTutorial();
+        maybeShowTutorial();
+        assert(!document.getElementById('tutorial-tip').classList.contains('show'),
+          'tutorial not repeated');
+      });
+
+      test('DEBUG表示ゲート', function () {
+        var bar = document.getElementById('debug-bar');
+        if (DEBUG_MODE) {
+          assert(document.body.classList.contains('debug-mode'), 'debug class');
+          assertEq(window.getComputedStyle(bar).display, 'flex', 'debug bar visible');
+        } else {
+          assert(!document.body.classList.contains('debug-mode'), 'no debug class');
+          assertEq(window.getComputedStyle(bar).display, 'none', 'debug bar hidden');
+        }
+      });
+    } finally {
+      clearAiTimers();
+      if (popupTimer) {
+        clearTimeout(popupTimer);
+        popupTimer = null;
+      }
+      popups = [];
+      hitFlashIds = {};
+      clearFx();
+      currentChapterIdx = saved.chapter;
+      terrains = saved.terrains;
+      bases = saved.bases;
+      turn = saved.turn;
+      phase = saved.phase;
+      units = clonePlain(saved.units);
+      selected = saved.selectedId ? units.filter(function (u) {
+        return u.id === saved.selectedId;
+      })[0] || null : null;
+      sortie = saved.sortie.slice();
+      baseStock = clonePlain(saved.baseStock);
+      playerProgress = clonePlain(saved.playerProgress);
+      committedProgress = saved.committedProgress ?
+        clonePlain(saved.committedProgress) : null;
+      undoStack = clonePlain(saved.undoStack);
+      battleActive = saved.battleActive;
+      resumeLoaded = saved.resumeLoaded;
+      placing = saved.placing;
+      placeSel = saved.placeSelId ? units.filter(function (u) {
+        return u.id === saved.placeSelId;
+      })[0] || null : null;
+      placeStart = clonePlain(saved.placeStart);
+      lastLvMsg = saved.lastLvMsg;
+      threatIds = clonePlain(saved.threatIds);
+      storyState = saved.storyState;
+      SORTIE_CAP = saved.sortieCap;
+      seOn = saved.seOn;
+      isDragging = false;
+      dropState = 'idle';
+      pendingMoveSnapshot = null;
+      rayCache = null;
+      targetsInRange = [];
+      lockedTarget = null;
+      storageKeys.forEach(function (key) {
+        try {
+          if (savedStorage[key] === null) window.localStorage.removeItem(key);
+          else window.localStorage.setItem(key, savedStorage[key]);
+        } catch (e) {}
+      });
+      overlayIds.forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.classList.toggle('show', savedOverlays[id]);
+      });
+      document.getElementById('btn-title-start').textContent = saved.titleStartText;
+      updateAllMaps();
+      updateHeader();
+      document.getElementById('info-bar').innerHTML = saved.infoHtml;
+      render();
+    }
+
+    var passed = results.filter(function (r) { return r.ok; }).length;
+    var summary = { passed: passed, total: results.length, results: results };
+    window.__SRPG_TEST_RESULTS__ = summary;
+    if (window.console && console.log) {
+      console.log('[SRPG self-test] ' + passed + '/' + results.length + ' passed', summary);
+    }
+
+    var oldPanel = document.getElementById('self-test-panel');
+    if (oldPanel) oldPanel.remove();
+    var panel = document.createElement('div');
+    panel.id = 'self-test-panel';
+    panel.setAttribute('role', 'status');
+    panel.style.cssText = 'position:fixed;inset:8px;z-index:999;overflow:auto;' +
+      'background:rgba(5,10,20,.96);color:#e5e7eb;border:2px solid ' +
+      (passed === results.length ? '#22c55e' : '#ef4444') +
+      ';border-radius:12px;padding:14px;font:13px/1.55 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif';
+    var heading = document.createElement('div');
+    heading.style.cssText = 'display:flex;justify-content:space-between;gap:12px;align-items:center';
+    var title = document.createElement('strong');
+    title.textContent = '自動テスト ' + passed + '/' + results.length + ' passed';
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '閉じる';
+    close.onclick = function () { panel.remove(); };
+    heading.appendChild(title);
+    heading.appendChild(close);
+    panel.appendChild(heading);
+    var list = document.createElement('ol');
+    list.style.cssText = 'margin:10px 0 0;padding-left:24px';
+    results.forEach(function (r) {
+      var item = document.createElement('li');
+      item.textContent = (r.ok ? '✓ ' : '✗ ') + r.name +
+        (r.ok ? '' : ' — ' + r.error);
+      item.style.color = r.ok ? '#bbf7d0' : '#fecaca';
+      list.appendChild(item);
+    });
+    panel.appendChild(list);
+    document.body.appendChild(panel);
+    return summary;
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>
+</body>
+</html>
+
