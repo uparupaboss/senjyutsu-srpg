@@ -509,6 +509,77 @@
     white-space: nowrap;
   }
 
+  /* Debug level buttons: dashed pink so they never read as game UI */
+  #info-bar {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  #debug-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    border-top: 1px dashed #3c517a;
+    padding-top: 3px;
+  }
+
+  .debug-label {
+    font-size: 8px;
+    font-weight: 900;
+    letter-spacing: 0.12em;
+    color: #f472b6;
+    border: 1px dashed #f472b6;
+    border-radius: 3px;
+    padding: 0 3px;
+    white-space: nowrap;
+  }
+
+  .debug-target {
+    font-size: 9px;
+    color: var(--text-sub);
+    margin-right: auto;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  button.debug-btn {
+    background: #2a1220;
+    border: 1px dashed #f472b6;
+    color: #fbcfe8;
+    font-size: 9.5px;
+    font-weight: 800;
+    padding: 2px 7px;
+    border-radius: 4px;
+    min-width: 38px;
+  }
+
+  .sortie-row {
+    display: flex;
+    gap: 5px;
+    align-items: stretch;
+  }
+
+  .sortie-row .chapter-opt {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .sortie-debug {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    justify-content: center;
+  }
+
+  .sortie-debug .debug-btn {
+    flex: 1;
+    padding: 2px 5px;
+  }
+
   /* Chapter Select & Result Overlays */
   .overlay {
     display: none;
@@ -846,8 +917,16 @@
     </div>
   </main>
 
-  <footer id="info-bar">
-    <div class="hint">連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有</div>
+  <footer>
+    <div id="info-bar">
+      <div class="hint">連携上限: 攻+30%・守+2 ／ 拠点回復: 物資を部隊で共有</div>
+    </div>
+    <div id="debug-bar" aria-label="デバッグ用レベル変更">
+      <span class="debug-label">DEBUG</span>
+      <span id="debug-target" class="debug-target">味方を選択</span>
+      <button id="btn-debug-lv-down" class="debug-btn" title="DEBUG: 選択中の味方のレベルを1下げる" disabled>Lv-</button>
+      <button id="btn-debug-lv-up" class="debug-btn" title="DEBUG: 選択中の味方のレベルを1上げる" disabled>Lv+</button>
+    </div>
   </footer>
 
   <!-- Opening Title Screen -->
@@ -1506,17 +1585,21 @@
   function plateName(u) { return u.charName || u.name; }
   function dispName(u) { return u.charName ? u.charName + '（' + u.name + '）' : u.name; }
 
+  // Base (Lv1, unpromoted) stats per class. makeUnit builds from this and
+  // the debug level buttons recalculate from it, so the two never drift.
+  var UNIT_BASE = {
+    giant:   { icon: '巨', name: 'ジャイアント', cost: 2, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
+    demon:   { icon: '将', name: '大将',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
+    dragon:  { icon: '竜', name: 'ドラゴン',     cost: 2, radius: 30, hp: 40, atk: 13, def: 7,  moveBudget: 145, atkR: 68 },
+    knight:  { icon: '騎', name: 'ナイト',       cost: 1, radius: 21, hp: 22, atk: 10, def: 5,  moveBudget: 192, atkR: 54 },
+    soldier: { icon: '歩', name: 'ソルジャー',   cost: 1, radius: 21, hp: 22, atk: 9,  def: 5,  moveBudget: 136, atkR: 58 },
+    archer:  { icon: '弓', name: 'アーチャー',   cost: 1, radius: 21, hp: 17, atk: 10, def: 4,  moveBudget: 116, atkR: 150 },
+    armor:   { icon: '鎧', name: 'アーマー',     cost: 1, radius: 21, hp: 26, atk: 10, def: 10, moveBudget: 104, atkR: 52 },
+    mage:    { icon: '術', name: 'メイジ',       cost: 1, radius: 21, hp: 14, atk: 11, def: 2,  moveBudget: 112, atkR: 122 }
+  };
+
   function makeUnit(id, team, cls, x, y) {
-    var base = {
-      giant:   { icon: '巨', name: 'ジャイアント', cost: 2, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
-      demon:   { icon: '将', name: '大将',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
-      dragon:  { icon: '竜', name: 'ドラゴン',     cost: 2, radius: 30, hp: 40, atk: 13, def: 7,  moveBudget: 145, atkR: 68 },
-      knight:  { icon: '騎', name: 'ナイト',       cost: 1, radius: 21, hp: 22, atk: 10, def: 5,  moveBudget: 192, atkR: 54 },
-      soldier: { icon: '歩', name: 'ソルジャー',   cost: 1, radius: 21, hp: 22, atk: 9,  def: 5,  moveBudget: 136, atkR: 58 },
-      archer:  { icon: '弓', name: 'アーチャー',   cost: 1, radius: 21, hp: 17, atk: 10, def: 4,  moveBudget: 116, atkR: 150 },
-      armor:   { icon: '鎧', name: 'アーマー',     cost: 1, radius: 21, hp: 26, atk: 10, def: 10, moveBudget: 104, atkR: 52 },
-      mage:    { icon: '術', name: 'メイジ',       cost: 1, radius: 21, hp: 14, atk: 11, def: 2,  moveBudget: 112, atkR: 122 }
-    }[cls];
+    var base = UNIT_BASE[cls];
 
     var prog = (team === 'player' && playerProgress[cls]) ? playerProgress[cls] : { lv: 1, exp: 0, promoted: false };
     var lv = prog.lv || 1;
@@ -2129,6 +2212,90 @@
       pops.push({ x: unit.x, y: unit.y - unit.radius - 22, text: '+' + amount + ' EXP', color: '#7dd3fc', size: 13 });
     }
     return leveledUp;
+  }
+
+  // ==================== Debug: level up/down buttons ====================
+  // Recalculate a player unit's stats from UNIT_BASE at its current level,
+  // using the same growth as awardExp (+3 HP / +2 ATK / +1 DEF per level)
+  // and the same Lv3 promotion rule. Crossing Lv3 in either direction
+  // promotes/demotes (name, icon, move/range/radius/DEF all revert).
+  // Current HP shifts by the max-HP delta, clamped to 1..maxHp while alive.
+  function recalcPlayerStats(unit) {
+    var base = UNIT_BASE[unit.cls];
+    if (!base) return;
+    var oldMaxHp = unit.maxHp;
+    var bonusLv = Math.max(0, unit.lv - 1);
+    unit.promoted = unit.lv >= 3 && !!CLASS_CHANGES[unit.cls];
+    unit.name = base.name;
+    unit.icon = base.icon;
+    unit.maxHp = base.hp + bonusLv * 3;
+    unit.atk = base.atk + bonusLv * 2;
+    unit.def = base.def + bonusLv;
+    unit.moveBudget = base.moveBudget;
+    unit.atkR = base.atkR;
+    unit.radius = base.radius;
+    if (unit.promoted) applyPromotionStats(unit);
+    if (unit.hp > 0) {
+      unit.hp = Math.max(1, Math.min(unit.maxHp, unit.hp + (unit.maxHp - oldMaxHp)));
+    } else if (unit.hp > unit.maxHp) {
+      unit.hp = unit.maxHp;
+    }
+    if (unit.lv >= MAX_LV) unit.exp = 0;
+  }
+
+  // Change one player unit's level by delta (clamped to 1..MAX_LV).
+  // playerProgress is updated too, so the debug level is what the
+  // chapter-clear save stores. Returns false when clamped (no change).
+  function debugChangeLevel(unit, delta) {
+    if (!unit || unit.team !== 'player') return false;
+    var newLv = Math.max(1, Math.min(MAX_LV, unit.lv + delta));
+    if (newLv === unit.lv) return false;
+    unit.lv = newLv;
+    recalcPlayerStats(unit);
+    var prev = playerProgress[unit.cls] || {};
+    var entry = { lv: unit.lv, exp: unit.exp, promoted: !!unit.promoted };
+    if ('injured' in prev) entry.injured = prev.injured;
+    playerProgress[unit.cls] = entry;
+    return true;
+  }
+
+  var debugSyncCache = '';
+  function syncDebugLvButtons() {
+    var down = document.getElementById('btn-debug-lv-down');
+    var up = document.getElementById('btn-debug-lv-up');
+    var label = document.getElementById('debug-target');
+    if (!down || !up || !label) return;
+    var u = (selected && selected.team === 'player' && selected.hp > 0) ? selected : null;
+    var key = u ? (u.id + ':' + u.lv + ':' + (isDragging ? 1 : 0)) : 'none';
+    if (key === debugSyncCache) return;
+    debugSyncCache = key;
+    down.disabled = !u || isDragging || u.lv <= 1;
+    up.disabled = !u || isDragging || u.lv >= MAX_LV;
+    label.textContent = u ? plateName(u) + ' Lv' + u.lv : '味方を選択';
+  }
+
+  function onDebugLevelButton(delta) {
+    if (!selected || selected.team !== 'player' || selected.hp <= 0 || isDragging) return;
+    if (!debugChangeLevel(selected, delta)) {
+      syncDebugLvButtons();
+      return;
+    }
+    // Move budget / attack range may have changed (promotion boundary):
+    // refresh the move polygon, support/focus maps and target lock.
+    if (rayCache) {
+      var origin = (selected.moved && selected.moveOrigin) ? selected.moveOrigin : selected;
+      rayCache = computeRayCache(selected, origin.x, origin.y);
+    }
+    updateAllMaps();
+    targetsInRange = findTargetsInRange(selected);
+    lockedTarget = targetsInRange.length === 1 ? targetsInRange[0] : null;
+    showPopups([{
+      x: selected.x, y: selected.y - selected.radius - 26,
+      text: 'DEBUG Lv' + selected.lv, color: '#f9a8d4', size: 14
+    }], {}, 900);
+    updateInfoBar();
+    render();
+    syncDebugLvButtons();
   }
 
   // ==================== Terrain Lookup ====================
@@ -3109,6 +3276,7 @@
 
   function render() {
     if (!ctx) return;
+    syncDebugLvButtons();
     drawTerrain();
     drawBase(bases.player, 'player');
     drawBase(bases.enemy, 'enemy');
@@ -4764,16 +4932,37 @@
     var list = document.getElementById('sortie-list');
     function draw() {
       var cost = roster.reduce(function (n, u) { return n + (picked[u.id] ? u.cost : 0); }, 0);
-      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存';
+      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + '\nDEBUG: Lv-/Lv+でレベル変更';
       document.getElementById('btn-sortie-go').disabled = !cost || cost > SORTIE_CAP;
       list.innerHTML = '';
       roster.forEach(function (u) {
-        var b = document.createElement('button'), hurt = isInjured(u.cls);
+        var hurt = isInjured(u.cls);
+        var row = document.createElement('div');
+        row.className = 'sortie-row';
+        var b = document.createElement('button');
         b.className = 'chapter-opt' + (picked[u.id] ? ' active' : '');
         b.disabled = hurt;
         b.innerHTML = '<b>' + (picked[u.id] ? '✓ ' : '') + dispName(u) + '　コスト' + u.cost + '</b><span>Lv' + u.lv + (hurt ? '｜負傷中（この章は休み）' : (SKILL_TEXT[u.cls] ? '｜' + SKILL_TEXT[u.cls] : '')) + '</span>';
         b.onclick = function () { picked[u.id] = !picked[u.id]; draw(); };
-        list.appendChild(b);
+        row.appendChild(b);
+        var dbg = document.createElement('div');
+        dbg.className = 'sortie-debug';
+        var minus = document.createElement('button');
+        minus.className = 'debug-btn';
+        minus.textContent = 'Lv-';
+        minus.title = 'DEBUG: レベルを1下げる';
+        minus.disabled = u.lv <= 1;
+        minus.onclick = function () { if (debugChangeLevel(u, -1)) draw(); };
+        var plus = document.createElement('button');
+        plus.className = 'debug-btn';
+        plus.textContent = 'Lv+';
+        plus.title = 'DEBUG: レベルを1上げる';
+        plus.disabled = u.lv >= MAX_LV;
+        plus.onclick = function () { if (debugChangeLevel(u, 1)) draw(); };
+        dbg.appendChild(minus);
+        dbg.appendChild(plus);
+        row.appendChild(dbg);
+        list.appendChild(row);
       });
     }
     document.getElementById('btn-sortie-go').onclick = function () {
@@ -4922,6 +5111,13 @@
     document.getElementById('btn-cancel').addEventListener('click', function () {
       undoLastAction();
     });
+    document.getElementById('btn-debug-lv-down').addEventListener('click', function () {
+      onDebugLevelButton(-1);
+    });
+    document.getElementById('btn-debug-lv-up').addEventListener('click', function () {
+      onDebugLevelButton(1);
+    });
+    syncDebugLvButtons();
     document.getElementById('btn-end').addEventListener('click', function () {
       if (phase === 'player') runEnemyTurn();
     });
