@@ -609,6 +609,15 @@
     color: #fbcfe8;
   }
 
+  /* Enemy intent prediction, shown while an enemy is tapped (threat view) */
+  .intent-row {
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: #fdba74;
+  }
+  .intent-row.danger { color: #fca5a5; }
+
   /* First-time tutorial tip (chapters 1-3): a small card over the field,
      shown once per chapter after sortie; tap anywhere on it to close. */
   #tutorial-tip {
@@ -1805,9 +1814,9 @@
     },
     {
       title: '第3章「川辺の橋渡し」',
-      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [4, 2], bg: 'ch03',
+      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [4, 0], bg: 'ch03',
       shortTitle: '第3章 川辺の橋渡し',
-      story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
+      story: '大河を分断する2本の石橋。敵は引かない。橋の出口をふさいで迎え撃て。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
       synopsis: '本隊が川を渡る間、アレン隊は橋の砦を守る。物資は限られている。',
       talkBefore: [['ドルガン', '橋は俺が塞ぐ'], ['セオ', '物資は計画的に。回復は誰に使うか選んで']],
@@ -1984,12 +1993,12 @@
     talkAfter: [['セオ', '密林を抜けた。湖が見える']],
     land: [['forest',80,260,70],['forest',310,380,70],['bush',195,320,34]],
     foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260],['knight',110,300],['soldier',195,110]] });
-  defineChapter({ name: '湖畔の籠城', goal: ['defend', 8], stock: [4, 0], lv: 6, bg: 'ch09', story: '援軍が来るまで持ちこたえろ。',
+  defineChapter({ name: '湖畔の籠城', goal: ['defend', 8], stock: [4, 0], lv: 6, bg: 'ch09', story: '湖の間の狭路をふさいで、援軍が来るまで持ちこたえろ。',
     synopsis: 'ミレ湖畔の砦を奪ったアレン隊。帝国の反撃を籠城で受ける。',
-    talkBefore: [['ドルガン', '砦は任せろ'], ['セオ', '物資は4。敵の物資が尽きれば撤退も止まる']],
+    talkBefore: [['ドルガン', '湖の間は俺が塞ぐ'], ['セオ', '敵に物資はない。狭路で止めれば拠点へは行かせない']],
     talkAfter: [['バルド', '砦は守り切った。関所が見えてきた']],
     land: [['water',70,350,70,45],['water',320,350,70,45],['fort',195,470,44]],
-    foes: [['knight',120,230],['knight',270,230],['soldier',195,275],['armor',195,195],['archer',300,150],['knight',55,285],['knight',335,285]] });
+    foes: [['knight',120,230],['knight',270,230],['soldier',195,275],['armor',195,195],['archer',300,150],['knight',80,270],['knight',310,270]] });
   defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 5, bg: 'ch10', story: '重装兵が守る狭い関所。',
     synopsis: '帝都への道を塞ぐ黒鉄関。隘路の砦に重装兵が陣取る。',
     talkBefore: [['セオ', '重装兵には私の魔法が効く'], ['アレン', '集中攻撃で関を破る']],
@@ -2459,6 +2468,18 @@
       // moving away from an enemy you already touch stays allowed
       return d <= unit.radius + e.radius + ZOC_MARGIN && d < dist(ox, oy, e.x, e.y);
     });
+  }
+
+  // Centre distance at which a mover is stopped by a holder's ZOC.
+  function zocStopDist(mover, holder) {
+    return mover.radius + holder.radius + ZOC_MARGIN;
+  }
+
+  // Radius of a player unit's blockade footprint, measured against a
+  // standard enemy (radius 21). Large enemies (radius 30) are stopped
+  // 9px farther out, so this guide never overstates the seal.
+  function blockadeRadius(u) {
+    return 21 + u.radius + ZOC_MARGIN;
   }
 
   // ==================== Cached 36-Direction Raycast ====================
@@ -3475,6 +3496,282 @@
     ctx.restore();
   }
 
+  // ==================== Blockade line (封鎖線) ====================
+  // The player's own ZOC, drawn as a formation: each ally's stop-circle
+  // (blockadeRadius) plus links where circles overlap each other, reach
+  // water/rock, or reach the field edge. A linked chain across a bridge
+  // mouth or the gap between lakes reads as "the enemy stops here".
+  // Water is costly ground, not a wall, so a water link means the enemy
+  // must either stop at the line or wade slowly around it -- the intent
+  // arrows show which. Shown while dragging an ally (forming the line),
+  // while an ally is selected, and while an enemy threat view is open
+  // (checking whether the line holds); hidden otherwise.
+  function blockadeLinks() {
+    var players = units.filter(function (u) { return u.team === 'player' && u.hp > 0; });
+    var nodes = players.map(function (u) { return { u: u, r: blockadeRadius(u), linked: false }; });
+    var pairs = [], barriers = [], edges = [];
+    var i, j;
+    for (i = 0; i < nodes.length; i++) {
+      for (j = i + 1; j < nodes.length; j++) {
+        var a = nodes[i], b = nodes[j];
+        var d = dist(a.u.x, a.u.y, b.u.x, b.u.y);
+        if (d > a.r + b.r) continue;
+        a.linked = b.linked = true;
+        // Circle intersection points (the pinch points of the seal);
+        // fall back to the midpoint when one circle contains the other.
+        var pts = [];
+        if (d > Math.abs(a.r - b.r) && d > 0.001) {
+          var along = (d * d + a.r * a.r - b.r * b.r) / (2 * d);
+          var h = Math.sqrt(Math.max(0, a.r * a.r - along * along));
+          var mx = a.u.x + (b.u.x - a.u.x) * along / d;
+          var my = a.u.y + (b.u.y - a.u.y) * along / d;
+          var px = -(b.u.y - a.u.y) / d, py = (b.u.x - a.u.x) / d;
+          pts.push({ x: mx + px * h, y: my + py * h });
+          pts.push({ x: mx - px * h, y: my - py * h });
+        } else {
+          pts.push({ x: (a.u.x + b.u.x) / 2, y: (a.u.y + b.u.y) / 2 });
+        }
+        pairs.push({ a: a, b: b, pts: pts });
+      }
+    }
+    // Barrier shapes: water and rock. A water rectangle under bridges is
+    // split into the segments the bridges do not cover, so an ally on a
+    // bridge links to the water on both sides of the deck.
+    var bridges = terrains.filter(function (s) { return s.bridge && s.rect; });
+    var shapes = [];
+    terrains.forEach(function (s) {
+      if (s.type !== 'water' && s.type !== 'rock') return;
+      if (s.rect) {
+        var cuts = [[s.x, s.x + s.w]];
+        bridges.forEach(function (br) {
+          if (br.y > s.y + s.h || br.y + br.h < s.y) return;
+          var next = [];
+          cuts.forEach(function (seg) {
+            if (br.x > seg[0]) next.push([seg[0], Math.min(seg[1], br.x)]);
+            if (br.x + br.w < seg[1]) next.push([Math.max(seg[0], br.x + br.w), seg[1]]);
+          });
+          cuts = next;
+        });
+        cuts.forEach(function (seg) {
+          if (seg[1] - seg[0] > 2) shapes.push({ type: s.type, rect: true, x: seg[0], y: s.y, w: seg[1] - seg[0], h: s.h });
+        });
+      } else {
+        shapes.push(s);
+      }
+    });
+    nodes.forEach(function (nd) {
+      var u = nd.u;
+      shapes.forEach(function (s) {
+        var cx = null, cy = null, gap = null;
+        if (s.rect) {
+          if (u.x >= s.x && u.x <= s.x + s.w && u.y >= s.y && u.y <= s.y + s.h) return; // standing in it
+          cx = Math.max(s.x, Math.min(s.x + s.w, u.x));
+          cy = Math.max(s.y, Math.min(s.y + s.h, u.y));
+          gap = dist(u.x, u.y, cx, cy);
+        } else if (s.rx && s.ry) {
+          var nx = (u.x - s.x) / s.rx, ny = (u.y - s.y) / s.ry;
+          if (nx * nx + ny * ny <= 1) return;
+          gap = 1e9;
+          for (var k = 0; k < 36; k++) {
+            var ang = k * Math.PI / 18;
+            var ex = s.x + Math.cos(ang) * s.rx, ey = s.y + Math.sin(ang) * s.ry;
+            var dd = dist(u.x, u.y, ex, ey);
+            if (dd < gap) { gap = dd; cx = ex; cy = ey; }
+          }
+        } else if (s.r) {
+          var dc = dist(u.x, u.y, s.x, s.y);
+          if (dc <= s.r) return;
+          gap = dc - s.r;
+          cx = s.x + (u.x - s.x) / dc * s.r;
+          cy = s.y + (u.y - s.y) / dc * s.r;
+        }
+        if (gap !== null && gap <= nd.r) {
+          nd.linked = true;
+          barriers.push({ node: nd, x: cx, y: cy, type: s.type });
+        }
+      });
+      if (u.x - nd.r <= 0) { nd.linked = true; edges.push({ node: nd, x: 0, y: u.y }); }
+      if (u.x + nd.r >= FW) { nd.linked = true; edges.push({ node: nd, x: FW, y: u.y }); }
+      if (u.y - nd.r <= 0) { nd.linked = true; edges.push({ node: nd, x: u.x, y: 0 }); }
+      if (u.y + nd.r >= FH) { nd.linked = true; edges.push({ node: nd, x: u.x, y: FH }); }
+    });
+    return { nodes: nodes, pairs: pairs, barriers: barriers, edges: edges,
+             hasLink: pairs.length + barriers.length + edges.length > 0 };
+  }
+
+  function threatViewActive() {
+    return units.some(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+  }
+
+  function zocGuideActive() {
+    return phase === 'player' && selected && selected.team === 'player' &&
+      selected.hp > 0 && !selected.acted && !selected.moved && selected.cls !== 'dragon';
+  }
+
+  function drawBlockade() {
+    if (phase !== 'player' || placing) return;
+    var selPlayer = selected && selected.team === 'player' && selected.hp > 0;
+    if (!isDragging && !selPlayer && !threatViewActive()) return;
+    var bl = blockadeLinks();
+    var strong = isDragging;
+    ctx.save();
+    // Footprint fill + union boundary for linked allies (and the ally
+    // being dragged/selected, so a forming link can be judged). Boundary
+    // arcs inside another ally's circle are skipped: the outer edge of
+    // the combined footprint is the line the enemy is stopped at.
+    bl.nodes.forEach(function (nd) {
+      var isSel = selPlayer && selected.id === nd.u.id;
+      if (!nd.linked && !isSel) return;
+      ctx.beginPath();
+      ctx.arc(nd.u.x, nd.u.y, nd.r, 0, Math.PI * 2);
+      ctx.fillStyle = strong ? 'rgba(56, 189, 248, 0.07)' : 'rgba(56, 189, 248, 0.05)';
+      ctx.fill();
+      var step = Math.PI / 45;
+      for (var pass = 0; pass < 2; pass++) {
+        ctx.beginPath();
+        var pen = false;
+        for (var k = 0; k <= 90; k++) {
+          var ang = k * step;
+          var x = nd.u.x + Math.cos(ang) * nd.r;
+          var y = nd.u.y + Math.sin(ang) * nd.r;
+          var insideOther = bl.nodes.some(function (o) {
+            return o !== nd && dist(x, y, o.u.x, o.u.y) < o.r - 1;
+          });
+          if (insideOther) { pen = false; continue; }
+          if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = pass === 0 ? 5 : (strong ? 2.8 : 2.2);
+        ctx.strokeStyle = pass === 0 ? 'rgba(8, 47, 73, 0.55)'
+          : (strong ? 'rgba(125, 211, 252, 0.98)' : 'rgba(125, 211, 252, 0.8)');
+        ctx.stroke();
+      }
+    });
+    // Links: ally-ally, ally-barrier, ally-edge.
+    function linkLine(x1, y1, x2, y2) {
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+      ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(8, 47, 73, 0.5)'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+      ctx.lineWidth = strong ? 3 : 2.4; ctx.strokeStyle = 'rgba(165, 243, 252, 0.92)'; ctx.stroke();
+    }
+    bl.pairs.forEach(function (pr) { linkLine(pr.a.u.x, pr.a.u.y, pr.b.u.x, pr.b.u.y); });
+    bl.barriers.forEach(function (ba) { linkLine(ba.node.u.x, ba.node.u.y, ba.x, ba.y); });
+    bl.edges.forEach(function (ed) { linkLine(ed.node.u.x, ed.node.u.y, ed.x, ed.y); });
+    // Nodes at pinch/contact points.
+    function nodeDiamond(x, y) {
+      ctx.beginPath();
+      ctx.moveTo(x, y - 6); ctx.lineTo(x + 6, y); ctx.lineTo(x, y + 6); ctx.lineTo(x - 6, y);
+      ctx.closePath();
+      ctx.fillStyle = '#ecfeff'; ctx.fill();
+      ctx.lineWidth = 1.6; ctx.strokeStyle = '#0284c7'; ctx.stroke();
+    }
+    bl.pairs.forEach(function (pr) { pr.pts.forEach(function (pt) { nodeDiamond(pt.x, pt.y); }); });
+    bl.barriers.forEach(function (ba) { nodeDiamond(ba.x, ba.y); });
+    bl.edges.forEach(function (ed) { nodeDiamond(ed.x, ed.y); });
+    ctx.restore();
+    if (bl.hasLink) {
+      drawRangeLabel(74, zocGuideActive() ? 34 : 14, '水色＝封鎖線（敵停止）', '#7dd3fc');
+    }
+  }
+
+  // ==================== Enemy intent arrows (敵の狙い) ====================
+  // Orange arrow = where the enemy is predicted to move next turn, ring =
+  // predicted stopping point, red ring = the ally it aims at. The
+  // prediction reuses the enemy AI's own evaluation (evaluateEnemyIntent),
+  // so it matches what the AI would do from the current formation; moving
+  // an ally while dragging redraws it live. Shown for tapped enemies
+  // (threat view, with a label) and for every enemy while an ally is
+  // being dragged (arrows only, so the field stays readable).
+  function drawIntentArrow(x1, y1, x2, y2, color, width, dash, shorten) {
+    var d = dist(x1, y1, x2, y2);
+    if (d < 4) return;
+    var ux = (x2 - x1) / d, uy = (y2 - y1) / d;
+    var ex = x2 - ux * (shorten || 0), ey = y2 - uy * (shorten || 0);
+    ctx.save();
+    ctx.setLineDash(dash || []);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(ex, ey);
+    ctx.lineWidth = width + 3.2; ctx.strokeStyle = 'rgba(9, 15, 28, 0.55)'; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(ex, ey);
+    ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
+    ctx.setLineDash([]);
+    var hx = ex, hy = ey, hs = 9 + width * 1.6;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy);
+    ctx.lineTo(hx - ux * hs - uy * hs * 0.45, hy - uy * hs + ux * hs * 0.45);
+    ctx.lineTo(hx - ux * hs + uy * hs * 0.45, hy - uy * hs - ux * hs * 0.45);
+    ctx.closePath();
+    ctx.fillStyle = color; ctx.fill();
+    ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(9, 15, 28, 0.7)'; ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawEnemyIntents() {
+    if (phase !== 'player' || placing) return;
+    var tapped = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0 && threatIds[u.id]; });
+    var list = isDragging
+      ? units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; })
+      : tapped;
+    if (!list.length) return;
+    var labelled = {};
+    tapped.forEach(function (u) { labelled[u.id] = true; });
+    ctx.save();
+    list.forEach(function (en) {
+      var it = evaluateEnemyIntent(en);
+      if (!it) return;
+      var isLabelled = !!labelled[en.id];
+      var alpha = isLabelled ? 1 : 0.78;
+      ctx.globalAlpha = alpha;
+      var color = it.kind === 'retreat' || it.kind === 'wait' ? '#facc15'
+        : (it.breach || it.kind === 'focus') ? '#ef4444' : '#fb923c';
+      var width = isLabelled ? 3.2 : 2.4;
+      var movedDist = dist(en.x, en.y, it.x, it.y);
+      if (it.kind === 'focus' && it.target) {
+        drawIntentArrow(en.x, en.y, it.target.x, it.target.y, color, width + 0.6, [7, 4], it.target.radius + 6);
+      } else if (movedDist >= 10) {
+        drawIntentArrow(en.x, en.y, it.x, it.y, color, width,
+          it.kind === 'retreat' ? [7, 5] : null, 8);
+        // Predicted stopping point.
+        ctx.beginPath();
+        ctx.arc(it.x, it.y, 9, 0, Math.PI * 2);
+        ctx.lineWidth = 2.2; ctx.strokeStyle = color; ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(it.x, it.y, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = color; ctx.fill();
+        if (it.stoppedBy && it.stoppedBy.length && !it.breach) {
+          // Violet bar across the arrow tip: the blockade line stops it here.
+          var d = movedDist, ux = (it.x - en.x) / d, uy = (it.y - en.y) / d;
+          ctx.beginPath();
+          ctx.moveTo(it.x - uy * 13, it.y + ux * 13);
+          ctx.lineTo(it.x + uy * 13, it.y - ux * 13);
+          ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(24, 12, 48, 0.6)'; ctx.stroke();
+          ctx.lineWidth = 3; ctx.strokeStyle = '#c4b5fd'; ctx.stroke();
+        }
+        if (it.target && it.canHit) {
+          drawIntentArrow(it.x, it.y, it.target.x, it.target.y, '#ef4444', width - 0.6, [5, 4], it.target.radius + 6);
+        } else if (it.breach) {
+          drawIntentArrow(it.x, it.y, bases.player.x, bases.player.y, '#ef4444', width, null, 16);
+        }
+      } else if (it.target && it.canHit) {
+        drawIntentArrow(en.x, en.y, it.target.x, it.target.y, color, width, [5, 4], it.target.radius + 6);
+      }
+      if (it.target && (it.canHit || it.kind === 'focus')) {
+        ctx.beginPath();
+        ctx.arc(it.target.x, it.target.y, it.target.radius + 7, 0, Math.PI * 2);
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2.4; ctx.strokeStyle = '#ef4444'; ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (isLabelled || it.breach) {
+        var lx = (en.x + it.x) / 2, ly = (en.y + it.y) / 2 - 16;
+        if (it.kind === 'focus' && it.target) { lx = (en.x + it.target.x) / 2; ly = (en.y + it.target.y) / 2 - 16; }
+        drawRangeLabel(lx, ly, intentShortLabel(it), it.breach ? '#fca5a5' : '#fdba74');
+      }
+      ctx.globalAlpha = 1;
+    });
+    ctx.restore();
+    drawRangeLabel(FW - 74, 14, '橙＝敵の狙い（予測）', '#fdba74');
+  }
+
+
   function render() {
     if (!ctx) return;
     syncDebugLvButtons();
@@ -3512,6 +3809,7 @@
 
     // Clarity guides over the range fills, under the units themselves.
     drawZocRanges();
+    drawBlockade();
     drawGuardRanges();
     if (placing) drawPlacementGuides();
 
@@ -3524,6 +3822,7 @@
       if (selIdx !== -1) { drawOrder.splice(selIdx, 1); drawOrder.push(selected); }
     }
     for (var i = 0; i < drawOrder.length; i++) drawUnit(drawOrder[i]);
+    drawEnemyIntents();
 
     var nowMs = performance.now();
     drawFxGhosts(nowMs);
@@ -4021,6 +4320,14 @@
       ? '<div class="boss-skill-row">固有スキル「' + bossSk.name + '」：HPが半分以下になると次の敵ターン開始時に発動。' +
         bossSk.desc + (selected.bossSkillUsed ? '（使用済）' : '（未使用）') + '</div>'
       : '';
+    var intentRow = '';
+    if (selected.team === 'enemy' && phase === 'player') {
+      var selIntent = evaluateEnemyIntent(selected);
+      if (selIntent) {
+        intentRow = '<div class="intent-row' + (selIntent.breach ? ' danger' : '') +
+          '">次の狙い（予測）：' + intentLongLabel(selIntent) + '</div>';
+      }
+    }
 
     bar.innerHTML =
       '<div class="info-row">' +
@@ -4037,7 +4344,7 @@
       '<div class="info-row">' +
         '<div class="badges-wrap">' + terrainHtml + supHtml + weakHtml + expHtml + '</div>' +
         rightHtml +
-      '</div>' + bossRow;
+      '</div>' + intentRow + bossRow;
 
     var atkBtn = document.getElementById('btn-attack');
     if (atkBtn) {
@@ -4154,19 +4461,22 @@
     return null;
   }
 
+  // Would this enemy retreat if it acted now? Pure (no mutation), so the
+  // intent prediction can ask without changing state. Hysteresis: starts
+  // at RETREAT_HP_RATIO, stops above REENGAGE_HP_RATIO, and only while
+  // its base still has supplies -- once spent, it fights to the finish.
+  function isRetreatingNow(u) {
+    if (!u || u.team !== 'enemy' || u.hp <= 0) return false;
+    if (u.baseHealLeft <= 0) return false;
+    var ratio = u.hp / u.maxHp;
+    if (ratio <= RETREAT_HP_RATIO) return true;
+    if (ratio > REENGAGE_HP_RATIO) return false;
+    return !!u.retreating;
+  }
+
   function updateEnemyRetreatFlag(u) {
     if (!u || u.team !== 'enemy' || u.hp <= 0) return;
-    // Only allow retreating if baseHealLeft > 0; once spent, fight to the finish!
-    if (u.baseHealLeft <= 0) {
-      u.retreating = false;
-      return;
-    }
-    var ratio = u.hp / u.maxHp;
-    if (ratio <= RETREAT_HP_RATIO) {
-      u.retreating = true;
-    } else if (ratio > REENGAGE_HP_RATIO) {
-      u.retreating = false;
-    }
+    u.retreating = isRetreatingNow(u);
   }
 
   function performAttack(atk, def, snipe) {
@@ -4877,6 +5187,157 @@
     return -180 * (sup.rawCount - 1);
   }
 
+  // ==================== Enemy intent evaluation (shared AI core) ====================
+  // One enemy's decision from the current board, using exactly the
+  // scoring the enemy turn applies: focus-attack participation first,
+  // then retreat-to-heal, then the offensive hunt (isolated targets,
+  // effective matchups, focus coordination, and -- in defend chapters --
+  // running for the player base). processEnemyStep executes this; the
+  // intent arrows and the tapped-enemy info row display it. It is a
+  // prediction from the current formation: enemies act in sequence, so
+  // earlier enemy moves can change a later enemy's choice.
+  // unactedEnemies defaults to every living unacted enemy (the player-
+  // phase view); the enemy turn passes its remaining queue.
+  function evaluateEnemyIntent(en, unactedEnemies) {
+    if (!en || en.team !== 'enemy' || en.hp <= 0) return null;
+    var players = units.filter(function (u) { return u.team === 'player' && u.hp > 0; });
+    if (!players.length) return null;
+    if (!unactedEnemies) {
+      unactedEnemies = units.filter(function (u) { return u.team === 'enemy' && !u.acted && u.hp > 0; });
+    }
+    var defend = CHAPTERS[currentChapterIdx].goal.type === 'defend';
+
+    // Focus attack: the AI opens with the best-scoring focus group, so an
+    // enemy already in range of a focusable ally is predicted to join it.
+    var bestFocus = null, bestFocusScore = -1e9;
+    players.forEach(function (pl) {
+      var attackers = unactedEnemies.filter(function (a) {
+        return !isRetreatingNow(a) && isInAttackCircle(a, pl);
+      });
+      if (attackers.length >= 2 && attackers.indexOf(en) !== -1) {
+        var fScore = attackers.length * 400 + getIsolationScoreAdjustment(pl);
+        if (fScore > bestFocusScore) {
+          bestFocusScore = fScore;
+          bestFocus = { target: pl, count: attackers.length };
+        }
+      }
+    });
+    if (bestFocus) {
+      return { kind: 'focus', x: en.x, y: en.y, target: bestFocus.target,
+               focusCount: bestFocus.count, canHit: true, breach: false,
+               stoppedBy: [], cache: null };
+    }
+
+    var cache = computeRayCache(en, en.x, en.y);
+    var candidates = sampleCandidatePositions(en, cache);
+
+    // Retreat to the enemy base to heal (only while supplies remain).
+    if (isRetreatingNow(en) && en.baseHealLeft > 0) {
+      if (isOnOwnBase(en)) {
+        return { kind: 'wait', x: en.x, y: en.y, target: null, canHit: false,
+                 breach: false, stoppedBy: [], cache: cache };
+      }
+      var eb = bases.enemy;
+      var bestRetreat = candidates[0], bestRetreatScore = -1e9;
+      for (var rc = 0; rc < candidates.length; rc++) {
+        var rCand = candidates[rc];
+        var dToBase = dist(rCand.x, rCand.y, eb.x, eb.y);
+        var inPlayerThreat = 0;
+        for (var rp = 0; rp < players.length; rp++) {
+          if (dist(rCand.x, rCand.y, players[rp].x, players[rp].y) <= players[rp].atkR + en.radius * 0.55) {
+            inPlayerThreat++;
+          }
+        }
+        var rScore = -dToBase - inPlayerThreat * 90;
+        if (dToBase <= BASE_HEAL_RADIUS) rScore += 250;
+        if (rScore > bestRetreatScore) {
+          bestRetreatScore = rScore;
+          bestRetreat = rCand;
+        }
+      }
+      return { kind: 'retreat', x: bestRetreat.x, y: bestRetreat.y, target: null,
+               canHit: false, breach: false, stoppedBy: [], cache: cache };
+    }
+
+    // Offensive: hunt the isolated, coordinate focus, run the base.
+    var bestPos = null, bestTarget = null, bestScore = -1e9;
+    for (var c = 0; c < candidates.length; c++) {
+      var cand = candidates[c];
+      var defBonus = getTerrainDef(cand.x, cand.y);
+      for (var ti = 0; ti < players.length; ti++) {
+        var target = players[ti];
+        var d = dist(cand.x, cand.y, target.x, target.y);
+        var canHit = d <= en.atkR + target.radius * 0.55;
+        var effBonus = isEffective(en, target) ? 500 : 0;
+        var isoAdj = getIsolationScoreAdjustment(target);
+        var othersInRange = 0;
+        for (var oe = 0; oe < unactedEnemies.length; oe++) {
+          var other = unactedEnemies[oe];
+          if (other.id !== en.id && !other.retreating && isInAttackCircle(other, target)) othersInRange++;
+        }
+        var score = 0;
+        if (canHit) {
+          score += 1000 + effBonus + isoAdj + othersInRange * 750;
+          score += (target.maxHp - target.hp) * 16 + defBonus * 22;
+          if (en.cls === 'mage' || en.cls === 'archer') score += d * 0.45;
+        } else {
+          score -= d;
+          score += (effBonus * 0.25) + (isoAdj * 0.35) + othersInRange * 80 + defBonus * 10;
+        }
+        if (defend) {
+          var toBase = dist(cand.x, cand.y, bases.player.x, bases.player.y);
+          score += toBase <= BASE_HEAL_RADIUS ? 5000 : -toBase * 2;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestPos = cand;
+          bestTarget = target;
+        }
+      }
+    }
+    if (!bestPos) bestPos = { x: en.x, y: en.y };
+    var canHitDest = !!bestTarget &&
+      dist(bestPos.x, bestPos.y, bestTarget.x, bestTarget.y) <= en.atkR + bestTarget.radius * 0.55;
+    var baseDist = dist(bestPos.x, bestPos.y, bases.player.x, bases.player.y);
+    // Allies whose ZOC the predicted stopping point sits in: the line is
+    // what stops this enemy there (dragons ignore ZOC, so never listed).
+    var stoppedBy = en.cls === 'dragon' ? [] : players.filter(function (pl) {
+      return dist(bestPos.x, bestPos.y, pl.x, pl.y) <= zocStopDist(en, pl) + 8;
+    });
+    return { kind: canHitDest ? 'attack' : 'move', x: bestPos.x, y: bestPos.y,
+             target: bestTarget, canHit: canHitDest,
+             breach: defend && baseDist <= BASE_HEAL_RADIUS,
+             baseDist: baseDist, stoppedBy: stoppedBy, cache: cache };
+  }
+
+  function intentShortLabel(it) {
+    if (!it) return '';
+    if (it.breach) return '拠点侵入！';
+    if (it.kind === 'focus') return '集中攻撃×' + it.focusCount;
+    if (it.kind === 'retreat') return '撤退して回復';
+    if (it.kind === 'wait') return '回復待機';
+    if (it.stoppedBy && it.stoppedBy.length && it.canHit) return '封鎖線で足止め';
+    if (it.target) return '狙い：' + plateName(it.target);
+    return '移動';
+  }
+
+  function intentLongLabel(it) {
+    if (!it) return '';
+    if (it.breach) return '味方拠点へ侵入します（防衛失敗）。進路をふさいでください';
+    if (it.kind === 'focus') return plateName(it.target) + 'への集中攻撃に参加（敵×' + it.focusCount + '）';
+    if (it.kind === 'retreat') return '負傷のため敵拠点へ撤退して回復';
+    if (it.kind === 'wait') return '敵拠点で回復待機';
+    var stopped = it.stoppedBy && it.stoppedBy.length;
+    if (it.canHit && it.target) {
+      return plateName(it.target) + 'へ進んで攻撃' + (stopped ? '（封鎖線で足止め中）' : '');
+    }
+    if (it.target) {
+      return plateName(it.target) + 'へ接近' + (stopped ? '（封鎖線で止まります）' : '');
+    }
+    return '移動';
+  }
+
+
   function runEnemyTurn() {
     if (phase === 'ended' || placing) return;
     clearAiTimers();
@@ -4966,12 +5427,14 @@
       var en = unactedEnemies[0];
       updateEnemyRetreatFlag(en);
 
-      var enCache = computeRayCache(en, en.x, en.y);
-      var candidates = sampleCandidatePositions(en, enCache);
+      // The decision itself lives in evaluateEnemyIntent (shared with
+      // the intent arrows); here it is only executed.
+      var intent = evaluateEnemyIntent(en, unactedEnemies);
+      var enCache = intent.cache || computeRayCache(en, en.x, en.y);
 
       // ---------- Limited Retreat & Regroup Behavior (ONLY if baseHealLeft > 0) ----------
-      if (en.retreating && en.baseHealLeft > 0) {
-        if (isOnOwnBase(en)) {
+      if (intent.kind === 'wait' || intent.kind === 'retreat') {
+        if (intent.kind === 'wait') {
           en.acted = true;
           updateInfoBar('<div class="hint-enemy">⚠ ' + plateName(en) + 'は拠点で回復待機中…</div>');
           showPopups([{ x: en.x, y: en.y - en.radius - 18, text: '回復待機', color: '#4ade80', size: 13 }], {}, 650);
@@ -4980,29 +5443,8 @@
           return;
         }
 
-        var eb = bases.enemy;
-        var bestRetreat = candidates[0];
-        var bestRetreatScore = -1e9;
-
-        for (var rc = 0; rc < candidates.length; rc++) {
-          var rCand = candidates[rc];
-          var dToBase = dist(rCand.x, rCand.y, eb.x, eb.y);
-          var inPlayerThreat = 0;
-          for (var rp = 0; rp < players.length; rp++) {
-            if (dist(rCand.x, rCand.y, players[rp].x, players[rp].y) <= players[rp].atkR + en.radius * 0.55) {
-              inPlayerThreat++;
-            }
-          }
-          var rScore = -dToBase - inPlayerThreat * 90;
-          if (dToBase <= BASE_HEAL_RADIUS) rScore += 250;
-          if (rScore > bestRetreatScore) {
-            bestRetreatScore = rScore;
-            bestRetreat = rCand;
-          }
-        }
-
         enemyWalk(en);
-        var finalRetreat = resolveCollision(bestRetreat.x, bestRetreat.y, en, function (px, py) {
+        var finalRetreat = resolveCollision(intent.x, intent.y, en, function (px, py) {
           return clampToRayCache(px, py, enCache);
         });
         if (!finalRetreat.blocked) {
@@ -5018,49 +5460,8 @@
       }
 
       // ---------- Offensive AI: Hunt the Isolated + Focus Coordination ----------
-      var bestPos = null;
-      var bestTarget = null;
-      var bestScore = -1e9;
-
-      for (var c = 0; c < candidates.length; c++) {
-        var cand = candidates[c];
-        var defBonus = getTerrainDef(cand.x, cand.y);
-
-        for (var t = 0; t < players.length; t++) {
-          var target = players[t];
-          var d = dist(cand.x, cand.y, target.x, target.y);
-          var canHit = d <= en.atkR + target.radius * 0.55;
-          var effBonus = isEffective(en, target) ? 500 : 0;
-          var isoAdj = getIsolationScoreAdjustment(target);
-
-          var othersInRange = 0;
-          for (var oe = 0; oe < unactedEnemies.length; oe++) {
-            var other = unactedEnemies[oe];
-            if (other.id !== en.id && !other.retreating && isInAttackCircle(other, target)) othersInRange++;
-          }
-
-          var score = 0;
-          if (canHit) {
-            score += 1000 + effBonus + isoAdj + othersInRange * 750;
-            score += (target.maxHp - target.hp) * 16 + defBonus * 22;
-            if (en.cls === 'mage' || en.cls === 'archer') score += d * 0.45;
-          } else {
-            score -= d;
-            score += (effBonus * 0.25) + (isoAdj * 0.35) + othersInRange * 80 + defBonus * 10;
-          }
-
-          if (CHAPTERS[currentChapterIdx].goal.type === 'defend') {
-            var toBase = dist(cand.x, cand.y, bases.player.x, bases.player.y);
-            score += toBase <= BASE_HEAL_RADIUS ? 5000 : -toBase * 2;
-          }
-
-          if (score > bestScore) {
-            bestScore = score;
-            bestPos = cand;
-            bestTarget = target;
-          }
-        }
-      }
+      var bestPos = { x: intent.x, y: intent.y };
+      var bestTarget = intent.target;
 
       if (bestPos) {
         enemyWalk(en);
@@ -5182,8 +5583,8 @@
     {
       title: '移動と反撃',
       body: '味方をドラッグし、指を離すと移動確定。そのターンは再移動できません（キャンセル可）。\n' +
-            '敵周りの紫の円に入ると、その場で移動が止まります。\n' +
-            '攻撃した敵が生き残り、こちらが敵の射程内なら反撃を受けます。'
+            '敵周りの紫の円に入ると、その場で移動が止まります。逆に味方の水色の封鎖線に入った敵もそこで止まります。\n' +
+            '敵をタップすると危険範囲と次の狙い（橙の矢印）が見えます。攻撃した敵が生き残り、こちらが敵の射程内なら反撃を受けます。'
     },
     {
       title: 'スキル',
@@ -5191,9 +5592,9 @@
             '移動後に下のボタンで発動します（アレンだけは敵を倒すと自動で再行動）。内容は出撃画面で確認できます。'
     },
     {
-      title: '反撃の見方',
-      body: '攻撃ボタンの「与◯／受◯」で、反撃で受けるダメージを確認できます。\n' +
-            'リーナの狙撃は反撃なし。ルグナーの「かばう」は緑の円内の味方への攻撃を肩代わりします。'
+      title: '橋をふさぐ',
+      body: '橋の出口に味方を置くと、水色の封鎖線が川とつながって敵はそこで止まります。ドラッグ中は敵全員の狙い（橙の矢印）が見えるので、止められているか確認できます。\n' +
+            '攻撃ボタンの「与◯／受◯」で反撃ダメージを確認。リーナの狙撃は反撃なし、ルグナーの「かばう」は緑の円内の味方への攻撃を肩代わりします。'
     }
   ];
 
