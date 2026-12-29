@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-<title>MOVE TEST: 6 CHAPTERS (BALANCED)</title>
+<title>MOVE TEST: 12 CHAPTERS (BALANCED)</title>
 <style>
   :root {
     --navy-dark: #090f1c;
@@ -1562,7 +1562,8 @@
       makeUnit('p2', 'player', 'knight',   62, 592),
       makeUnit('p3', 'player', 'soldier', 246, 578),
       makeUnit('p4', 'player', 'archer',  326, 596),
-      makeUnit('p5', 'player', 'mage',    195, 622)
+      makeUnit('p5', 'player', 'mage',    195, 622),
+      makeUnit('p6', 'player', 'armor',    70, 525)
     ];
   }
 
@@ -1623,7 +1624,7 @@
     },
     {
       title: '第3章「川辺の橋渡し」',
-      goal: {type:'defend',text:'6ターン防衛',turns:6}, stock: [3, 3], bg: 'ch03',
+      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [3, 3], bg: 'ch03',
       shortTitle: '第3章 川辺の橋渡し',
       story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
@@ -1646,6 +1647,7 @@
           makeUnit('p2', 'player', 'knight', 268, 492),
           makeUnit('p3', 'player', 'archer', 195, 578),
           makeUnit('p4', 'player', 'mage',   296, 566),
+          makeUnit('p5', 'player', 'armor',  122, 552),
           makeUnit('e1', 'enemy',  'armor',  122, 240),
           makeUnit('e2', 'enemy',  'armor',  268, 232),
           makeUnit('e3', 'enemy',  'mage',   112, 148),
@@ -1758,7 +1760,7 @@
     var goal = { type: g[0] };
     if (g[0] === 'all') goal.text = '敵を全滅';
     if (g[0] === 'break') goal.text = '敵拠点へ突破';
-    if (g[0] === 'defend') { goal.turns = g[1]; goal.text = g[1] + 'ターン防衛'; }
+    if (g[0] === 'defend') { goal.turns = g[1]; goal.text = g[1] + 'ターン拠点防衛'; }
     if (g[0] === 'boss') { goal.cls = g[1]; goal.text = (g[1] === 'demon' ? '大将' : 'ドラゴン') + '撃破'; }
     CHAPTERS.push({
       title: '第' + n + '章「' + d.name + '」',
@@ -2159,6 +2161,7 @@
     if (!atk || !def) return false;
     if (atk.cls === 'mage' && (def.cls === 'armor' || def.cls === 'giant' || def.cls === 'demon')) return true;
     if (atk.cls === 'archer' && def.cls === 'dragon') return true;
+    if (atk.cls === 'armor' && def.cls === 'knight') return true;
     if (atk.cls === 'knight' && (def.cls === 'mage' || def.cls === 'archer')) return true;
     return false;
   }
@@ -2175,6 +2178,18 @@
     var mult = (atk.cls === 'archer' && atk.promoted) ? 1.8 : 1.5;
     var total = eff ? Math.round(base * mult) : base;
     return { dmg: Math.max(1, total), effective: eff };
+  }
+
+  // ==================== Zone of Control (flyers ignore it) ====================
+  var ZOC_MARGIN = 18;
+  function entersZoc(unit, ox, oy, x, y) {
+    if (unit.cls === 'dragon') return false;
+    return units.some(function (e) {
+      if (e.team === unit.team || e.hp <= 0) return false;
+      var d = dist(x, y, e.x, e.y);
+      // moving away from an enemy you already touch stays allowed
+      return d <= unit.radius + e.radius + ZOC_MARGIN && d < dist(ox, oy, e.x, e.y);
+    });
   }
 
   // ==================== Cached 36-Direction Raycast ====================
@@ -2203,6 +2218,7 @@
         if (isHero) mult = 1.0;
         budget -= RAY_STEP * mult;
         r = nextR;
+        if (entersZoc(unit, ox, oy, nx, ny)) break; // stop on entering an enemy's zone
       }
 
       radii[i] = r;
@@ -3568,9 +3584,17 @@
         var fc = focusMap[lockedTarget.id] ? focusMap[lockedTarget.id].length : 0;
         var est = calcDamage(selected, lockedTarget);
         var effText = est.effective ? ' 特効!' : '';
+        // counter preview
+        var ctrText = '';
+        if (fc >= 2) {
+          var cu = focusCounterUnit(lockedTarget, focusMap[lockedTarget.id]);
+          if (cu) ctrText = ' 反撃:' + plateName(cu) + '-' + calcDamage(lockedTarget, cu).dmg;
+        } else if (est.dmg < lockedTarget.hp && isInAttackCircle(lockedTarget, selected)) {
+          ctrText = '／受' + calcDamage(lockedTarget, selected).dmg;
+        }
         var atkHtml = fc >= 2
-          ? '<button id="btn-focus" class="focus-btn">★集中×' + fc + effText + '</button>'
-          : '<button id="btn-attack" class="atk-btn">⚔攻撃(-' + est.dmg + effText + ')</button>';
+          ? '<button id="btn-focus" class="focus-btn">★集中×' + fc + effText + ctrText + '</button>'
+          : '<button id="btn-attack" class="atk-btn">⚔与' + est.dmg + ctrText + effText + ')</button>';
         rightHtml =
           '<div class="act-btns">' +
             atkHtml +
@@ -3765,6 +3789,29 @@
     showPopups(pops, flashes, countered ? 1650 : 1250);
   }
 
+  // Focus attacks draw one counter from the nearest participant within the target's reach.
+  function focusCounterUnit(target, participants) {
+    var best = null, bd = 1e9;
+    participants.forEach(function (a) {
+      var d = dist(a.x, a.y, target.x, target.y);
+      if (isInAttackCircle(target, a) && d < bd) { bd = d; best = a; }
+    });
+    return best;
+  }
+
+  function focusCounter(target, participants, delay, pops) {
+    var a = focusCounterUnit(target, participants);
+    if (target.hp <= 0 || !a) return;
+    var res = calcDamage(target, a);
+    a.hp = Math.max(0, a.hp - res.dmg);
+    var at = delay + 300;
+    addAttackFx(target, a, { delay: at, effective: res.effective, defeated: a.hp <= 0 });
+    setTimeout(function () { attackSound(target.cls); }, at);
+    hitSound(a.hp <= 0 ? 'defeat' : (res.effective ? 'effective' : 'normal'), (at + fxHitMs(target.cls)) / 1000);
+    pops.push({ x: a.x, y: a.y - 18, text: '反撃 -' + res.dmg, color: '#ff8a8a', size: 19, delay: at + fxHitMs(target.cls) });
+    updateEnemyRetreatFlag(a);
+  }
+
   function performFocusAttack(enemy, participants) {
     var count = participants.length;
     var baseSum = 0;
@@ -3806,6 +3853,8 @@
       { x: enemy.x, y: enemy.y - 12, text: '-' + totalDmg, color: '#ff5f5f', size: 26, delay: lastHitMs }
     ];
 
+    focusCounter(enemy, participants, lastHitMs, pops);
+
     var popsBefore = pops.length;
     for (var j = 0; j < count; j++) {
       awardExp(participants[j], EXP_FOCUS, pops);
@@ -3813,7 +3862,7 @@
     for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = lastHitMs + 160;
 
     units = units.filter(function (u) { return u.hp > 0; });
-    showPopups(pops, flashes, 1250 + count * 110);
+    showPopups(pops, flashes, 2000 + count * 110);
   }
 
   function performEnemyFocusAttack(playerTarget, participants) {
@@ -3853,8 +3902,10 @@
       { x: playerTarget.x, y: playerTarget.y - 12, text: '-' + totalDmg, color: '#ff3b3b', size: 26, delay: lastHitMs }
     ];
 
+    focusCounter(playerTarget, participants, lastHitMs, pops);
+
     units = units.filter(function (u) { return u.hp > 0; });
-    showPopups(pops, flashes, 1150 + count * 110);
+    showPopups(pops, flashes, 1900 + count * 110);
   }
 
   // ==================== Pointer Events ====================
@@ -4271,13 +4322,20 @@
     return false;
   }
 
+  function isBaseBreached() {
+    return CHAPTERS[currentChapterIdx].goal.type === 'defend' && units.some(function (u) {
+      return u.team === 'enemy' && u.hp > 0 && dist(u.x, u.y, bases.player.x, bases.player.y) <= BASE_HEAL_RADIUS;
+    });
+  }
+
   function checkVictoryOrDefeat() {
     if (phase === 'ended') return true;
+    var breached = isBaseBreached();
     var playersLeft = units.some(function (u) { return u.team === 'player' && u.hp > 0; });
     var enemiesLeft = units.some(function (u) { return u.team === 'enemy' && u.hp > 0; });
     var nextBtn = document.getElementById('btn-next');
 
-    if (playersLeft && (!enemiesLeft || isGoalReached())) {
+    if (playersLeft && !breached && (!enemiesLeft || isGoalReached())) {
       savePlayerProgress();
       committedProgress = JSON.parse(JSON.stringify(playerProgress));
       writeSave(Math.min(currentChapterIdx + 1, CHAPTERS.length - 1));
@@ -4310,7 +4368,7 @@
       }
       return true;
     }
-    if (!playersLeft) {
+    if (!playersLeft || breached) {
       phase = 'ended';
       clearAiTimers();
       updateHeader();
@@ -4320,7 +4378,7 @@
         if (phase !== 'ended' || currentChapterIdx !== defeatIdx) return;
         document.getElementById('result-title').textContent = '敗北…';
         document.getElementById('result-title').style.color = '#ff7b7b';
-        document.getElementById('result-desc').textContent = '味方部隊が全滅しました。\n隊列と連携バフを意識して再挑戦しましょう。';
+        document.getElementById('result-desc').textContent = breached ? '自軍拠点に敵が侵入しました。\n敵の進路をふさいで守りましょう。' : '味方部隊が全滅しました。\n隊列と連携バフを意識して再挑戦しましょう。';
         nextBtn.style.display = 'none';
         document.getElementById('result-overlay').classList.add('show');
         setBgmScene('defeat');
@@ -4525,6 +4583,11 @@
           } else {
             score -= d;
             score += (effBonus * 0.25) + (isoAdj * 0.35) + othersInRange * 80 + defBonus * 10;
+          }
+
+          if (CHAPTERS[currentChapterIdx].goal.type === 'defend') {
+            var toBase = dist(cand.x, cand.y, bases.player.x, bases.player.y);
+            score += toBase <= BASE_HEAL_RADIUS ? 5000 : -toBase * 2;
           }
 
           if (score > bestScore) {
