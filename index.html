@@ -1850,6 +1850,15 @@
   var lastEnemyTap = { id: null, time: 0 };
   var popups = [];
   var popupTimer = null;
+  var fxList = [];           // Active attack effects (visual only; state settles instantly)
+  var fxRaf = null;
+  var flashTimer = null;
+  var reduceMotion = false;
+  try {
+    var motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reduceMotion = !!motionMq.matches;
+    if (motionMq.addEventListener) motionMq.addEventListener('change', function (e) { reduceMotion = !!e.matches; });
+  } catch (e) {}
   var lastLvMsg = null;
   var aiTimers = [];
   var undoStack = [];            // Snapshots taken before each player action this phase (for キャンセル)
@@ -1916,6 +1925,7 @@
     }
     popups = [];
     hitFlashIds = {};
+    clearFx();
     healingBaseTeam = null;
     units = clonePlain(snap.units);
     turn = snap.turn;
@@ -2735,13 +2745,16 @@
     var eFocusCount = (isPlayer && enemyFocusMap[u.id]) ? enemyFocusMap[u.id].length : 0;
     var isEnemyFocus = eFocusCount >= 2;
     var isBumped = !!collidedUnitIds[u.id];
-    var isFlashing = !!hitFlashIds[u.id];
+    var fxSt = fxUnitState(u);
+    var isFlashing = !!hitFlashIds[u.id] || !!(fxSt && fxSt.flash);
+    var unitAlpha = fxSt ? fxSt.alpha : 1;
     var showAdvTag = selected && selected.team === 'player' && !selected.acted && !isPlayer && isEffective(selected, u);
     // Acted = action finished this turn, whichever path ended it (attack,
     // wait after moving with no target in range, focus participant, enemy
     // move/retreat). Both teams dim by the same standard in any phase;
     // moved-but-not-acted units stay bright with only the dashed ring.
-    var isActedDim = !!u.acted;
+    // The attacker stays bright while its attack effect plays, then dims.
+    var isActedDim = !!u.acted && !(fxSt && fxSt.acting);
 
     // Sprite geometry: feet stand on the foot ring (y = R + 2), body rises
     // above the unit center. Normal units ~64px tall (promoted armor grows
@@ -2754,7 +2767,8 @@
     var topY = spr ? footY - sprH : -R;
 
     ctx.save();
-    ctx.translate(u.x, u.y);
+    ctx.translate(u.x + (fxSt ? fxSt.dx : 0), u.y + (fxSt ? fxSt.dy : 0));
+    ctx.globalAlpha = unitAlpha;
 
     // Status rings lie on the ground around the feet when a sprite is shown;
     // the kanji fallback keeps the original circles around the disc.
@@ -2832,12 +2846,12 @@
       if (isFlashing) {
         ctx.filter = 'brightness(2.4) saturate(0.15)';
       } else if (isActedDim) {
-        ctx.globalAlpha = 0.42;
+        ctx.globalAlpha = 0.42 * unitAlpha;
         ctx.filter = 'grayscale(1) brightness(0.55) contrast(0.92)';
       }
       ctx.drawImage(spr, -sprW / 2, footY - sprH, sprW, sprH);
       ctx.filter = 'none';
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = unitAlpha;
     } else {
       ctx.beginPath();
       ctx.arc(0, 0, R, 0, Math.PI * 2);
@@ -2959,7 +2973,7 @@
     }
 
     ctx.font = 'bold 10px sans-serif';
-    var plate = plateName(u) + (u.acted ? '・済' : '');
+    var plate = plateName(u) + ((u.acted && !(fxSt && fxSt.acting)) ? '・済' : '');
     var nameW = ctx.measureText(plate).width + 8;
     ctx.fillStyle = 'rgba(9, 15, 28, 0.85)';
     ctx.fillRect(-nameW / 2, topY - 16, nameW, 13);
@@ -3112,24 +3126,50 @@
     }
     for (var i = 0; i < drawOrder.length; i++) drawUnit(drawOrder[i]);
 
+    var nowMs = performance.now();
+    drawFxGhosts(nowMs);
+    drawFx(nowMs);
+
     for (var p = 0; p < popups.length; p++) {
       var pop = popups[p];
+      var age = nowMs - (pop.t0 || 0);
+      if (age < 0) continue; // waits for its hit moment
+      var q = Math.min(1, age / (pop.dur || 1100));
+      var scale = 1, rise = 0, alpha = 1;
+      if (!reduceMotion) {
+        if (q < 0.16) { var bq = q / 0.16; scale = 0.4 + 0.95 * (1 - Math.pow(1 - bq, 3)); }
+        else if (q < 0.3) scale = 1.35 - 0.35 * ((q - 0.16) / 0.14);
+        rise = 24 * (1 - Math.pow(1 - Math.min(1, q * 1.2), 3));
+      }
+      if (q > 0.72) alpha = 1 - (q - 0.72) / 0.28;
       ctx.save();
-      ctx.font = 'bold ' + (pop.size || 20) + 'px sans-serif';
+      ctx.globalAlpha = alpha;
+      ctx.font = 'bold ' + ((pop.size || 20) * scale) + 'px sans-serif';
       ctx.textAlign = 'center';
       ctx.strokeStyle = '#000';
       ctx.lineWidth = 4;
-      ctx.strokeText(pop.text, pop.x, pop.y);
+      ctx.strokeText(pop.text, pop.x, pop.y - rise);
       ctx.fillStyle = pop.color;
-      ctx.fillText(pop.text, pop.x, pop.y);
+      ctx.fillText(pop.text, pop.x, pop.y - rise);
       ctx.restore();
     }
   }
 
   function showPopups(items, flashIds, duration) {
+    var total = duration || 1100;
+    var nowMs = performance.now();
     popups = items;
+    for (var i = 0; i < popups.length; i++) {
+      var delay = popups[i].delay || 0;
+      popups[i].t0 = nowMs + delay;
+      popups[i].dur = Math.max(200, total - delay);
+    }
     hitFlashIds = flashIds || {};
     render();
+    ensureAnimLoop();
+    if (flashTimer) clearTimeout(flashTimer);
+    // White hit-flash is a brief impact blink, not held for the whole popup.
+    flashTimer = setTimeout(function () { hitFlashIds = {}; flashTimer = null; render(); }, 300);
     if (popupTimer) clearTimeout(popupTimer);
     popupTimer = setTimeout(function () {
       popups = [];
@@ -3139,7 +3179,299 @@
       lastLvMsg = null;
       render();
       if (phase === 'player' && !selected) updateInfoBar();
-    }, duration || 1100);
+    }, total);
+  }
+
+  // ==================== Attack effects (visual only) ====================
+  // Game state (HP / acted / win-lose) settles immediately in the combat
+  // functions; these effects only sync what is seen and heard: the attacker
+  // lunges (or recoils), a class-shaped effect travels, the defender flashes
+  // white and recoils at the hit moment, damage numbers pop then, and a
+  // defeated unit fades out as light particles. One effect runs 0.48-0.6s.
+  var FX_TIMING = {
+    knight:  { dur: 480, hit: 0.34, lunge: 15 },
+    soldier: { dur: 480, hit: 0.34, lunge: 13 },
+    archer:  { dur: 540, hit: 0.55, lunge: -6 },
+    armor:   { dur: 520, hit: 0.38, lunge: 10 },
+    mage:    { dur: 580, hit: 0.58, lunge: -6 },
+    giant:   { dur: 540, hit: 0.40, lunge: 11 },
+    dragon:  { dur: 600, hit: 0.46, lunge: 9 },
+    demon:   { dur: 540, hit: 0.36, lunge: 13 }
+  };
+  function fxHitMs(cls) {
+    var t = FX_TIMING[cls] || FX_TIMING.soldier;
+    return reduceMotion ? 60 : Math.round(t.dur * t.hit);
+  }
+  function addAttackFx(atk, def, opts) {
+    opts = opts || {};
+    var t = FX_TIMING[atk.cls] || FX_TIMING.soldier;
+    var fx = {
+      t0: performance.now() + (opts.delay || 0),
+      dur: reduceMotion ? 200 : t.dur,
+      hit: reduceMotion ? 0.3 : t.hit,
+      lunge: reduceMotion ? 0 : t.lunge,
+      cls: atk.cls,
+      atkId: atk.id, ax: atk.x, ay: atk.y,
+      defId: def.id, dx: def.x, dy: def.y, defR: def.radius,
+      effective: !!opts.effective,
+      defeated: !!opts.defeated,
+      ghost: opts.defeated ? { cls: def.cls, team: def.team, x: def.x, y: def.y, radius: def.radius, cost: def.cost, icon: def.icon } : null,
+      seed: Math.random() * 1000
+    };
+    fxList.push(fx);
+    ensureAnimLoop();
+    return fx;
+  }
+  function clearFx() {
+    fxList = [];
+    if (fxRaf) { cancelAnimationFrame(fxRaf); fxRaf = null; }
+  }
+  function fxRemainingMs() {
+    var nowMs = performance.now(), left = 0;
+    for (var i = 0; i < fxList.length; i++) left = Math.max(left, fxList[i].t0 + fxList[i].dur - nowMs);
+    return left;
+  }
+  function ensureAnimLoop() {
+    if (fxRaf) return;
+    var tick = function () {
+      fxRaf = null;
+      var nowMs = performance.now();
+      fxList = fxList.filter(function (fx) { return nowMs < fx.t0 + fx.dur + 40; });
+      render();
+      if (fxList.length || popups.length) fxRaf = requestAnimationFrame(tick);
+    };
+    fxRaf = requestAnimationFrame(tick);
+  }
+  // Per-unit visual offset/flash/alpha from any running effect.
+  function fxUnitState(u) {
+    if (!fxList.length) return null;
+    var nowMs = performance.now(), st = null;
+    for (var i = 0; i < fxList.length; i++) {
+      var fx = fxList[i];
+      var p = (nowMs - fx.t0) / fx.dur;
+      if (p < 0 || p > 1) continue;
+      var vx = fx.dx - fx.ax, vy = fx.dy - fx.ay;
+      var len = Math.hypot(vx, vy) || 1;
+      vx /= len; vy /= len;
+      if (fx.atkId === u.id) {
+        st = st || { dx: 0, dy: 0, flash: false, alpha: 1, acting: false };
+        var amp = fx.lunge * Math.sin(Math.PI * Math.min(1, p * 1.12));
+        st.dx += vx * amp; st.dy += vy * amp * 0.55;
+        st.acting = true;
+      }
+      if (fx.defId === u.id && p >= fx.hit) {
+        st = st || { dx: 0, dy: 0, flash: false, alpha: 1, acting: false };
+        var q = (p - fx.hit) / (1 - fx.hit);
+        if (!reduceMotion) {
+          var rec = 9 * Math.sin(Math.PI * Math.min(1, q * 1.25)) * (1 - q * 0.4);
+          st.dx += vx * rec; st.dy += vy * rec * 0.55;
+        }
+        if (p < fx.hit + 0.22) st.flash = true;
+      }
+    }
+    return st;
+  }
+  function fxRand(seed, i) {
+    var x = Math.sin(seed * 127.1 + i * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  }
+  function drawFxGhosts(nowMs) {
+    for (var i = 0; i < fxList.length; i++) {
+      var fx = fxList[i];
+      if (!fx.ghost) continue;
+      var p = (nowMs - fx.t0) / fx.dur;
+      if (p < 0 || p > 1) continue;
+      if (units.some(function (u) { return u.id === fx.defId && u.hp > 0; })) continue;
+      var g = fx.ghost;
+      var fade = p < fx.hit ? 1 : 1 - Math.min(1, (p - fx.hit) / (1 - fx.hit));
+      var spr = getUnitSprite(g.cls, g.team === 'player');
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, fade);
+      if (p >= fx.hit && p < fx.hit + 0.22) ctx.filter = 'brightness(2.4) saturate(0.15)';
+      if (spr) {
+        var sprH = g.cost >= 2 ? 84 : Math.round(64 * g.radius / 21);
+        var sprW = sprH * spr.width / spr.height;
+        ctx.drawImage(spr, g.x - sprW / 2, g.y + g.radius + 2 - sprH, sprW, sprH);
+      } else {
+        ctx.beginPath();
+        ctx.arc(g.x, g.y, g.radius, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.fillStyle = '#111';
+        ctx.font = 'bold 18px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(g.icon, g.x, g.y + 1);
+      }
+      ctx.restore();
+    }
+  }
+  function drawFx(nowMs) {
+    for (var i = 0; i < fxList.length; i++) drawOneFx(fxList[i], nowMs);
+  }
+  function drawOneFx(fx, nowMs) {
+    var p = (nowMs - fx.t0) / fx.dur;
+    if (p < 0 || p > 1) return;
+    var ax = fx.ax, ay = fx.ay - 26, dx = fx.dx, dy = fx.dy - 24;
+    var ang = Math.atan2(dy - ay, dx - ax);
+    var distAD = Math.hypot(dx - ax, dy - ay) || 1;
+    var scale = fx.effective ? 1.4 : 1;
+    var main = fx.effective ? '#ffd93b' : '#ffffff';
+    var hitQ = p >= fx.hit ? Math.min(1, (p - fx.hit) / (1 - fx.hit)) : -1;
+    ctx.save();
+    ctx.lineCap = 'round';
+
+    if (reduceMotion) {
+      // Brief impact ring only; no travel, lunge, or particles.
+      if (hitQ >= 0) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, (10 + 18 * hitQ) * scale, 0, Math.PI * 2);
+        ctx.strokeStyle = main;
+        ctx.globalAlpha = 0.8 * (1 - hitQ);
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    var travel = Math.min(1, p / fx.hit);
+    if (fx.cls === 'knight') {
+      // Lance thrust: a bright line spearing from attacker to defender.
+      var ex = ax + (dx - ax) * travel, ey = ay + (dy - ay) * travel;
+      var tail = Math.max(0, travel - 0.45);
+      ctx.globalAlpha = p < fx.hit + 0.18 ? 0.95 : Math.max(0, 1 - (p - fx.hit - 0.18) / 0.2);
+      ctx.strokeStyle = fx.effective ? '#ffd93b' : '#bfe9ff';
+      ctx.lineWidth = 6 * scale;
+      ctx.beginPath(); ctx.moveTo(ax + (dx - ax) * tail, ay + (dy - ay) * tail); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2 * scale;
+      ctx.beginPath(); ctx.moveTo(ax + (dx - ax) * tail, ay + (dy - ay) * tail); ctx.lineTo(ex, ey); ctx.stroke();
+    } else if (fx.cls === 'soldier' || fx.cls === 'demon') {
+      // Sword arc sweeping across the defender (greatsword: wider, slower).
+      var sweep = Math.min(1, p / (fx.hit + 0.16));
+      var rad = (fx.defR + (fx.cls === 'demon' ? 26 : 17)) * scale;
+      var a0 = ang - 2.1 + sweep * 1.7;
+      ctx.globalAlpha = sweep < 1 ? 0.9 : Math.max(0, 1 - (p - fx.hit - 0.16) / 0.22);
+      ctx.strokeStyle = fx.effective ? '#ffd93b' : (fx.cls === 'demon' ? '#ffb3a0' : '#cfe8ff');
+      ctx.lineWidth = (fx.cls === 'demon' ? 10 : 7) * scale;
+      ctx.beginPath(); ctx.arc(dx, dy, rad, a0, a0 + 1.55); ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.6 * scale;
+      ctx.beginPath(); ctx.arc(dx, dy, rad, a0 + 0.12, a0 + 1.43); ctx.stroke();
+    } else if (fx.cls === 'archer') {
+      if (p < fx.hit) {
+        // Arrow on a shallow arc, oriented along its flight.
+        var px = ax + (dx - ax) * travel;
+        var py = ay + (dy - ay) * travel - Math.sin(Math.PI * travel) * Math.min(26, distAD * 0.16);
+        var vx = dx - ax, vy = (dy - ay) - Math.cos(Math.PI * travel) * Math.PI * Math.min(26, distAD * 0.16);
+        var va = Math.atan2(vy, vx);
+        var bx = px - Math.cos(va) * 17, by = py - Math.sin(va) * 17;
+        ctx.strokeStyle = '#f5deb3';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(px, py); ctx.stroke();
+        ctx.fillStyle = fx.effective ? '#ffd93b' : '#e8f4ff';
+        ctx.beginPath();
+        ctx.moveTo(px + Math.cos(va) * 6, py + Math.sin(va) * 6);
+        ctx.lineTo(px + Math.cos(va + 2.6) * 6, py + Math.sin(va + 2.6) * 6);
+        ctx.lineTo(px + Math.cos(va - 2.6) * 6, py + Math.sin(va - 2.6) * 6);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(bx, by); ctx.lineTo(bx - Math.cos(va - 0.5) * 6, by - Math.sin(va - 0.5) * 6);
+        ctx.moveTo(bx, by); ctx.lineTo(bx - Math.cos(va + 0.5) * 6, by - Math.sin(va + 0.5) * 6);
+        ctx.stroke();
+      }
+    } else if (fx.cls === 'mage') {
+      if (p < fx.hit + 0.1) {
+        // Magic bolt with a fading trail, bursting on arrival.
+        for (var tr = 4; tr >= 0; tr--) {
+          var tt = Math.max(0, travel - tr * 0.07);
+          var ox = ax + (dx - ax) * tt;
+          var oy = ay + (dy - ay) * tt - Math.sin(Math.PI * tt) * 12;
+          var orad = (tr === 0 ? 8.5 : 8.5 - tr * 1.5) * scale;
+          ctx.globalAlpha = tr === 0 ? 0.95 : 0.34 - tr * 0.06;
+          ctx.fillStyle = tr === 0 ? '#ffffff' : (fx.effective ? '#ffd93b' : '#a78bfa');
+          ctx.beginPath(); ctx.arc(ox, oy, Math.max(1.5, orad), 0, Math.PI * 2); ctx.fill();
+          if (tr === 0) {
+            ctx.globalAlpha = 0.4;
+            ctx.fillStyle = fx.effective ? '#ffd93b' : '#8b5cf6';
+            ctx.beginPath(); ctx.arc(ox, oy, 15 * scale, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+    } else if (fx.cls === 'dragon') {
+      // Flame breath: a flickering cone from the dragon to the defender.
+      var reach = Math.min(1, travel * 1.15);
+      var fx2 = ax + (dx - ax) * reach, fy2 = ay + (dy - ay) * reach;
+      var flick = 0.85 + 0.3 * Math.sin(nowMs * 0.09 + fx.seed);
+      var fadeFlame = p < fx.hit + 0.14 ? 1 : Math.max(0, 1 - (p - fx.hit - 0.14) / 0.24);
+      var layers = [
+        { w: 30, c: 'rgba(234,88,12,0.55)' },
+        { w: 20, c: 'rgba(249,115,22,0.75)' },
+        { w: 11, c: 'rgba(253,224,71,0.9)' }
+      ];
+      for (var li = 0; li < layers.length; li++) {
+        var wHalf = layers[li].w * scale * flick * (0.35 + 0.65 * reach);
+        var nx = Math.cos(ang + Math.PI / 2), ny = Math.sin(ang + Math.PI / 2);
+        ctx.globalAlpha = fadeFlame;
+        ctx.fillStyle = fx.effective && li === 2 ? 'rgba(255,255,255,0.95)' : layers[li].c;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.quadraticCurveTo((ax + fx2) / 2 + nx * wHalf, (ay + fy2) / 2 + ny * wHalf, fx2, fy2);
+        ctx.quadraticCurveTo((ax + fx2) / 2 - nx * wHalf, (ay + fy2) / 2 - ny * wHalf, ax, ay);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    if (hitQ >= 0) {
+      // Impact: radiating sparks for every class; a ground shockwave ring
+      // carries armor / giant blows (and any defeat).
+      var sparkLen = (13 + 20 * hitQ) * scale;
+      ctx.globalAlpha = Math.max(0, 1 - hitQ * 1.5);
+      ctx.strokeStyle = main;
+      ctx.lineWidth = 2.6 * scale;
+      for (var s = 0; s < 7; s++) {
+        var sa = ang + (s / 7) * Math.PI * 2 + fx.seed;
+        var r1 = 5 + 9 * hitQ;
+        ctx.beginPath();
+        ctx.moveTo(dx + Math.cos(sa) * r1, dy + Math.sin(sa) * r1);
+        ctx.lineTo(dx + Math.cos(sa) * (r1 + sparkLen * (0.6 + fxRand(fx.seed, s) * 0.6)),
+                   dy + Math.sin(sa) * (r1 + sparkLen * (0.6 + fxRand(fx.seed, s) * 0.6)));
+        ctx.stroke();
+      }
+      if (fx.cls === 'armor' || fx.cls === 'giant' || fx.defeated || fx.effective) {
+        var ringR = (9 + 40 * hitQ) * scale;
+        ctx.globalAlpha = 0.75 * (1 - hitQ);
+        ctx.strokeStyle = fx.effective ? '#ffd93b' : (fx.cls === 'giant' ? '#fca5a5' : '#e2e8f0');
+        ctx.lineWidth = Math.max(1, 6 * (1 - hitQ)) * scale;
+        ctx.beginPath();
+        ctx.ellipse(fx.dx, fx.dy + fx.defR - 2, ringR, ringR * 0.34, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(dx, dy, ringR * 0.72, 0, Math.PI * 2);
+        ctx.lineWidth = Math.max(1, 3.4 * (1 - hitQ)) * scale;
+        ctx.stroke();
+      }
+      if (fx.defeated) {
+        // Dissolve into rising light particles.
+        for (var pi = 0; pi < 18; pi++) {
+          var pa = fxRand(fx.seed, pi + 20) * Math.PI * 2;
+          var pv = 22 + fxRand(fx.seed, pi + 40) * 46;
+          var pxx = dx + Math.cos(pa) * pv * hitQ;
+          var pyy = dy + Math.sin(pa) * pv * hitQ * 0.7 - 34 * hitQ * hitQ;
+          ctx.globalAlpha = Math.max(0, 1 - hitQ) * 0.95;
+          ctx.fillStyle = pi % 3 === 0 ? '#ffd93b' : '#e0f2fe';
+          ctx.beginPath();
+          ctx.arc(pxx, pyy, (2.6 - 1.6 * hitQ) * (0.7 + fxRand(fx.seed, pi + 60) * 0.7), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
   }
 
   // ==================== Header & Slim Footer UI ====================
@@ -3391,20 +3723,31 @@
     var res = calcDamage(atk, def);
     def.hp = Math.max(0, def.hp - res.dmg);
     var defeated = def.hp <= 0;
+    var hitMs = fxHitMs(atk.cls);
+    addAttackFx(atk, def, { effective: res.effective, defeated: defeated });
+    hitSound(defeated ? 'defeat' : (res.effective ? 'effective' : 'normal'), hitMs / 1000);
     var flashes = {};
     flashes[def.id] = true;
 
     var pops = [];
     if (res.effective) {
-      pops.push({ x: def.x, y: def.y - def.radius - 22, text: '特効!', color: '#ffe033', size: 17 });
+      pops.push({ x: def.x, y: def.y - def.radius - 22, text: '特効!', color: '#ffe033', size: 17, delay: hitMs });
     }
-    pops.push({ x: def.x, y: def.y - 14, text: '-' + res.dmg, color: res.effective ? '#ffdd55' : '#ffffff', size: 22 });
+    pops.push({ x: def.x, y: def.y - 14, text: '-' + res.dmg, color: res.effective ? '#ffdd55' : '#ffffff', size: 22, delay: hitMs });
 
+    var countered = false;
     if (!defeated && isInAttackCircle(def, atk)) {
+      countered = true;
       var cRes = calcDamage(def, atk);
       atk.hp = Math.max(0, atk.hp - cRes.dmg);
-      flashes[atk.id] = true;
-      pops.push({ x: atk.x, y: atk.y - 18, text: '-' + cRes.dmg, color: '#ff8a8a', size: 19 });
+      var atkDefeated = atk.hp <= 0;
+      // Counterattack plays as its own beat right after the first blow.
+      var counterDelay = reduceMotion ? 240 : 520;
+      var cHitMs = counterDelay + fxHitMs(def.cls);
+      addAttackFx(def, atk, { delay: counterDelay, effective: cRes.effective, defeated: atkDefeated });
+      setTimeout(function () { attackSound(def.cls); }, counterDelay);
+      hitSound(atkDefeated ? 'defeat' : (cRes.effective ? 'effective' : 'normal'), cHitMs / 1000);
+      pops.push({ x: atk.x, y: atk.y - 18, text: '-' + cRes.dmg, color: '#ff8a8a', size: 19, delay: cHitMs });
     }
 
     updateEnemyRetreatFlag(def);
@@ -3413,15 +3756,16 @@
     atk.acted = true;
 
     if (atk.team === 'player' && atk.hp > 0) {
+      var popsBefore = pops.length;
       awardExp(atk, defeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = hitMs + 160;
     }
 
     units = units.filter(function (u) { return u.hp > 0; });
-    showPopups(pops, flashes, 1150);
+    showPopups(pops, flashes, countered ? 1650 : 1250);
   }
 
   function performFocusAttack(enemy, participants) {
-    participants.forEach(function (a, i) { setTimeout(function () { attackSound(a.cls); }, i * 110); });
     var count = participants.length;
     var baseSum = 0;
     var anyEff = false;
@@ -3438,24 +3782,41 @@
     var synergy = 1 + 0.25 * (count - 1);
     var totalDmg = Math.round(baseSum * synergy);
     enemy.hp = Math.max(0, enemy.hp - totalDmg);
+    var defeated = enemy.hp <= 0;
+
+    // Participants strike in turn, 110ms apart, sound and effect together;
+    // the final blow carries the defeat / effective emphasis.
+    participants.forEach(function (a, i) {
+      setTimeout(function () { attackSound(a.cls); }, i * 110);
+      var last = i === count - 1;
+      addAttackFx(a, enemy, {
+        delay: i * 110,
+        effective: last && anyEff,
+        defeated: last && defeated
+      });
+      hitSound(last && defeated ? 'defeat' : (last && anyEff ? 'effective' : 'normal'),
+        (i * 110 + fxHitMs(a.cls)) / 1000, last ? 1 : 0.55);
+    });
+    var lastHitMs = (count - 1) * 110 + fxHitMs(participants[count - 1].cls);
 
     updateEnemyRetreatFlag(enemy);
 
     var pops = [
-      { x: enemy.x, y: enemy.y - enemy.radius - 28, text: (anyEff ? '特効! ' : '') + '集中攻撃! ×' + count, color: '#ffe033', size: 18 },
-      { x: enemy.x, y: enemy.y - 12, text: '-' + totalDmg, color: '#ff5f5f', size: 26 }
+      { x: enemy.x, y: enemy.y - enemy.radius - 28, text: (anyEff ? '特効! ' : '') + '集中攻撃! ×' + count, color: '#ffe033', size: 18, delay: lastHitMs },
+      { x: enemy.x, y: enemy.y - 12, text: '-' + totalDmg, color: '#ff5f5f', size: 26, delay: lastHitMs }
     ];
 
+    var popsBefore = pops.length;
     for (var j = 0; j < count; j++) {
       awardExp(participants[j], EXP_FOCUS, pops);
     }
+    for (var ei = popsBefore; ei < pops.length; ei++) pops[ei].delay = lastHitMs + 160;
 
     units = units.filter(function (u) { return u.hp > 0; });
-    showPopups(pops, flashes, 1250);
+    showPopups(pops, flashes, 1250 + count * 110);
   }
 
   function performEnemyFocusAttack(playerTarget, participants) {
-    participants.forEach(function (a, i) { setTimeout(function () { attackSound(a.cls); }, i * 110); });
     var count = participants.length;
     var baseSum = 0;
     var anyEff = false;
@@ -3472,14 +3833,28 @@
     var synergy = 1 + 0.25 * (count - 1);
     var totalDmg = Math.round(baseSum * synergy);
     playerTarget.hp = Math.max(0, playerTarget.hp - totalDmg);
+    var defeated = playerTarget.hp <= 0;
+
+    participants.forEach(function (a, i) {
+      setTimeout(function () { attackSound(a.cls); }, i * 110);
+      var last = i === count - 1;
+      addAttackFx(a, playerTarget, {
+        delay: i * 110,
+        effective: last && anyEff,
+        defeated: last && defeated
+      });
+      hitSound(last && defeated ? 'defeat' : (last && anyEff ? 'effective' : 'normal'),
+        (i * 110 + fxHitMs(a.cls)) / 1000, last ? 1 : 0.55);
+    });
+    var lastHitMs = (count - 1) * 110 + fxHitMs(participants[count - 1].cls);
 
     var pops = [
-      { x: playerTarget.x, y: playerTarget.y - playerTarget.radius - 28, text: (anyEff ? '弱点! ' : '') + '敵集中攻撃! ×' + count, color: '#ff6b4a', size: 18 },
-      { x: playerTarget.x, y: playerTarget.y - 12, text: '-' + totalDmg, color: '#ff3b3b', size: 26 }
+      { x: playerTarget.x, y: playerTarget.y - playerTarget.radius - 28, text: (anyEff ? '弱点! ' : '') + '敵集中攻撃! ×' + count, color: '#ff6b4a', size: 18, delay: lastHitMs },
+      { x: playerTarget.x, y: playerTarget.y - 12, text: '-' + totalDmg, color: '#ff3b3b', size: 26, delay: lastHitMs }
     ];
 
     units = units.filter(function (u) { return u.hp > 0; });
-    showPopups(pops, flashes, 1100);
+    showPopups(pops, flashes, 1150 + count * 110);
   }
 
   // ==================== Pointer Events ====================
@@ -3613,10 +3988,25 @@
         noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
         var ch = noiseBuf.getChannelData(0);
         for (var i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+        // Limiter-style compressor: attack peaks sit clearly above the BGM
+        // (volume 0.4) without clipping when several sounds overlap.
         seOut = ac.createDynamicsCompressor();
+        seOut.threshold.value = -14;
+        seOut.knee.value = 8;
+        seOut.ratio.value = 12;
+        seOut.attack.value = 0.002;
+        seOut.release.value = 0.18;
         seOut.connect(ac.destination);
+        // Silent blip inside the unlocking gesture (older iOS Safari).
+        var unlock = ac.createBufferSource();
+        unlock.buffer = ac.createBuffer(1, 1, ac.sampleRate);
+        unlock.connect(ac.destination);
+        unlock.start(0);
       }
-      if (ac.state !== 'running') ac.resume();
+      if (ac.state !== 'running') {
+        var resumed = ac.resume();
+        if (resumed && resumed.catch) resumed.catch(function () {});
+      }
     } catch (e) { return null; }
     return ac;
   }
@@ -3695,11 +4085,86 @@
     [0, 130, 260].forEach(function (ms) { setTimeout(function () { walk.n++; stepSound(u); }, ms); });
   }
   function placeSound() { if (audio()) { tone('sine', 320, 160, 0.3, 0.09); tone('triangle', 660, 660, 0.08, 0.07, 0.05); } }
+
+  // Noise sweep f1 -> f2: blade / arrow / flame whooshes.
+  function whoosh(type, f1, f2, q, vol, dur, delay) {
+    var t = ac.currentTime + (delay || 0);
+    var src = ac.createBufferSource(), f = ac.createBiquadFilter();
+    src.buffer = noiseBuf; f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f1, t);
+    f.frequency.exponentialRampToValueAtTime(Math.max(40, f2), t + dur);
+    env(src, vol, t, dur, f);
+    src.start(t, Math.random() * 0.5, dur + 0.02);
+  }
+  // Inharmonic metal partials: lance / sword / plate ring.
+  function clang(base, vol, dur, delay) {
+    tone('square', base, base * 0.98, vol, dur, delay);
+    tone('square', base * 1.51, base * 1.48, vol * 0.6, dur * 0.8, delay);
+    tone('triangle', base * 2.76, base * 2.7, vol * 0.35, dur * 0.55, delay);
+  }
+  // Body thump with a midrange click, so it reads on a phone speaker too.
+  function thump(f1, f2, vol, dur, delay) {
+    tone('sine', f1, f2, vol, dur, delay);
+    hiss('bandpass', 900, 1.2, vol * 0.4, 0.05, delay);
+  }
+
+  // One recognisable voice per class, loud enough to sit over the BGM.
   function attackSound(cls) {
     if (!audio()) return;
-    if (cls === 'archer') { tone('triangle', 420, 180, 0.3, 0.12); hiss('highpass', 2500, 1, 0.25, 0.15, 0.06); }
-    else if (cls === 'mage') { tone('sawtooth', 200, 1200, 0.1, 0.3); hiss('bandpass', 1800, 2, 0.4, 0.3, 0.1); }
-    else { hiss('bandpass', 3200, 2, 0.4, 0.1); tone('square', 1300, 900, 0.08, 0.1, 0.05); tone('sine', 140, 50, 0.6, 0.15, 0.08); }
+    if (cls === 'knight') {          // lance thrust + metal ring
+      whoosh('bandpass', 800, 3000, 1.6, 0.85, 0.16);
+      clang(2350, 0.16, 0.22, 0.1);
+      thump(210, 80, 0.5, 0.14, 0.1);
+    } else if (cls === 'soldier') {  // sword slash
+      whoosh('bandpass', 3800, 900, 1.4, 0.95, 0.18);
+      clang(1750, 0.13, 0.18, 0.09);
+    } else if (cls === 'archer') {   // bowstring twang + arrow flight
+      tone('triangle', 340, 150, 0.55, 0.13);
+      tone('square', 680, 620, 0.1, 0.07, 0.01);
+      whoosh('bandpass', 1500, 3400, 2.2, 0.6, 0.24, 0.05);
+    } else if (cls === 'armor') {    // heavy blow + plate resonance
+      whoosh('lowpass', 1400, 300, 1, 0.7, 0.2);
+      thump(130, 45, 0.95, 0.24, 0.08);
+      clang(540, 0.2, 0.34, 0.08);
+    } else if (cls === 'mage') {     // magic bolt launch
+      tone('sawtooth', 280, 1650, 0.2, 0.32);
+      whoosh('bandpass', 900, 3000, 2.4, 0.65, 0.34, 0.04);
+      tone('sine', 1568, 1560, 0.14, 0.3, 0.1);
+      tone('sine', 2093, 2080, 0.1, 0.3, 0.17);
+    } else if (cls === 'giant') {    // ground-shaking slam
+      whoosh('lowpass', 900, 160, 1, 0.9, 0.26);
+      thump(95, 30, 1.0, 0.34, 0.1);
+      hiss('bandpass', 420, 1, 0.6, 0.2, 0.12);
+    } else if (cls === 'dragon') {   // roar + flame breath
+      tone('sawtooth', 115, 62, 0.4, 0.52);
+      tone('sawtooth', 172, 95, 0.26, 0.52, 0.02);
+      whoosh('bandpass', 500, 1100, 0.9, 0.85, 0.5);
+      whoosh('lowpass', 1600, 350, 1, 0.8, 0.5, 0.06);
+    } else {                         // demon (大将): heavy greatsword
+      whoosh('bandpass', 550, 2100, 1.3, 1.0, 0.24);
+      clang(880, 0.18, 0.3, 0.12);
+      thump(120, 40, 0.8, 0.22, 0.12);
+    }
+  }
+
+  // Impact layered on top of the swing, timed to the effect's hit moment.
+  function hitSound(kind, delay, volScale) {
+    if (!audio()) return;
+    var v = volScale || 1;
+    var d = delay || 0;
+    if (kind === 'defeat') {
+      thump(150, 32, 1.0 * v, 0.4, d);
+      hiss('lowpass', 850, 1, 0.75 * v, 0.32, d);
+      clang(1250, 0.16 * v, 0.4, d + 0.02);
+      tone('sawtooth', 620, 110, 0.14 * v, 0.42, d + 0.03);
+    } else if (kind === 'effective') {
+      hiss('bandpass', 2100, 1.4, 0.7 * v, 0.1, d);
+      clang(3200, 0.2 * v, 0.3, d);
+      thump(230, 85, 0.65 * v, 0.18, d);
+    } else {
+      hiss('bandpass', 1500, 1.3, 0.6 * v, 0.08, d);
+      thump(200, 75, 0.6 * v, 0.16, d);
+    }
   }
 
   function onPointerMove(evt) {
@@ -3822,8 +4287,17 @@
       var isFinal = (currentChapterIdx === CHAPTERS.length - 1);
       var clearedTitle = CHAPTERS[currentChapterIdx].title;
       var clearedTurn = turn;
+      var clearedIdx = currentChapterIdx;
+      // Let the finishing blow's effect play before covering the field;
+      // the result itself is already settled above.
+      var fxWait = Math.min(850, Math.max(0, fxRemainingMs() + 60));
+      setTimeout(function () {
+        if (phase !== 'ended' || currentChapterIdx !== clearedIdx) return;
+        showClearStory();
+      }, fxWait);
+      function showClearStory() {
       // Post-battle dialogue first; the clear / ending screen follows it.
-      showStory(clearedTitle, null, CHAPTERS[currentChapterIdx].talkAfter, function () {
+      showStory(clearedTitle, null, CHAPTERS[clearedIdx].talkAfter, function () {
         document.getElementById('result-title').textContent = isFinal ? '全章クリア！' : '章クリア！';
         document.getElementById('result-title').style.color = '#ffe066';
         document.getElementById('result-desc').textContent = isFinal
@@ -3833,18 +4307,24 @@
         document.getElementById('result-overlay').classList.add('show');
         setBgmScene(isFinal ? 'ending' : 'field');
       });
+      }
       return true;
     }
     if (!playersLeft) {
       phase = 'ended';
       clearAiTimers();
       updateHeader();
-      document.getElementById('result-title').textContent = '敗北…';
-      document.getElementById('result-title').style.color = '#ff7b7b';
-      document.getElementById('result-desc').textContent = '味方部隊が全滅しました。\n隊列と連携バフを意識して再挑戦しましょう。';
-      nextBtn.style.display = 'none';
-      document.getElementById('result-overlay').classList.add('show');
-      setBgmScene('defeat');
+      var defeatIdx = currentChapterIdx;
+      var defeatWait = Math.min(850, Math.max(0, fxRemainingMs() + 60));
+      setTimeout(function () {
+        if (phase !== 'ended' || currentChapterIdx !== defeatIdx) return;
+        document.getElementById('result-title').textContent = '敗北…';
+        document.getElementById('result-title').style.color = '#ff7b7b';
+        document.getElementById('result-desc').textContent = '味方部隊が全滅しました。\n隊列と連携バフを意識して再挑戦しましょう。';
+        nextBtn.style.display = 'none';
+        document.getElementById('result-overlay').classList.add('show');
+        setBgmScene('defeat');
+      }, defeatWait);
       return true;
     }
     return false;
@@ -4203,6 +4683,7 @@
     lastEnemyTap = { id: null, time: 0 };
     lastLvMsg = null;
     popups = [];
+    clearFx();
 
     document.getElementById('result-overlay').classList.remove('show');
     document.getElementById('chapter-overlay').classList.remove('show');
@@ -4277,7 +4758,10 @@
       try { localStorage.setItem(SE_KEY, seOn ? 'on' : 'off'); } catch (e) {}
       placeSound();
     });
+    // First gesture unlocks/resumes the SE context (SE defaults to ON).
     document.addEventListener('pointerdown', function () { audio(); }, true);
+    document.addEventListener('touchend', function () { audio(); }, { capture: true, passive: true });
+    document.addEventListener('keydown', function () { audio(); }, true);
     document.getElementById('btn-full-reset').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.add('show');
     });
