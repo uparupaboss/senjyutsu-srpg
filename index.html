@@ -1470,9 +1470,10 @@
   // Level Up & EXP constants
   var MAX_LV = 10;
   var EXP_TO_LEVEL = 100;
-  var EXP_ATTACK = 35;
-  var EXP_DEFEAT = 65;
-  var EXP_FOCUS = 40;
+  // Stage-1 balance: slower EXP so mains reach ~Lv5-7 late instead of Lv8-10.
+  var EXP_ATTACK = 20;
+  var EXP_DEFEAT = 40;
+  var EXP_FOCUS = 25;
 
   // Class Change definitions triggered automatically at Lv3
   var CLASS_CHANGES = {
@@ -1588,7 +1589,7 @@
   // Base (Lv1, unpromoted) stats per class. makeUnit builds from this and
   // the debug level buttons recalculate from it, so the two never drift.
   var UNIT_BASE = {
-    giant:   { icon: '巨', name: 'ジャイアント', cost: 2, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
+    giant:   { icon: '巨', name: 'ジャイアント', cost: 1, radius: 30, hp: 40, atk: 14, def: 8,  moveBudget: 112, atkR: 62 },
     demon:   { icon: '将', name: '大将',         cost: 2, radius: 30, hp: 48, atk: 15, def: 10, moveBudget: 110, atkR: 72 },
     dragon:  { icon: '竜', name: 'ドラゴン',     cost: 2, radius: 30, hp: 40, atk: 13, def: 7,  moveBudget: 145, atkR: 68 },
     knight:  { icon: '騎', name: 'ナイト',       cost: 1, radius: 21, hp: 22, atk: 10, def: 5,  moveBudget: 192, atkR: 54 },
@@ -1716,7 +1717,7 @@
     },
     {
       title: '第3章「川辺の橋渡し」',
-      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [3, 3], bg: 'ch03',
+      goal: {type:'defend',text:'6ターン拠点防衛',turns:6}, stock: [4, 2], bg: 'ch03',
       shortTitle: '第3章 川辺の橋渡し',
       story: '大河を分断する2本の石橋。拠点の物資は限りあり、計画的に使え。',
       desc: '中央の川と2本の橋。敵: 鎧×2・術×2・騎(5)',
@@ -1744,13 +1745,13 @@
           makeUnit('e2', 'enemy',  'armor',  268, 232),
           makeUnit('e3', 'enemy',  'mage',   112, 148),
           makeUnit('e4', 'enemy',  'mage',   278, 148),
-          makeUnit('e5', 'enemy',  'knight', 195, 168)
+          makeUnit('e5', 'enemy',  'knight', 195, 118)
         ];
       }
     },
     {
       title: '第4章「双城の挟撃」',
-      goal: {type:'all',text:'敵を全滅'}, stock: [3, 4], bg: 'ch04',
+      goal: {type:'all',text:'敵を全滅'}, stock: [3, 4], lv: 2, bg: 'ch04',
       shortTitle: '第4章 双城の挟撃',
       story: '東西にそびえる双子の砦。回復を使い切った敵はもう引かない。',
       desc: '左右に砦(守+3)。敵: 騎×2・弓・歩・術(5)',
@@ -1777,7 +1778,7 @@
     },
     {
       title: '第5章「竜の巣窟」',
-      goal: {type:'boss',text:'ドラゴン撃破',cls:'dragon'}, stock: [4, 3], bg: 'ch05',
+      goal: {type:'boss',text:'ドラゴン撃破',cls:'dragon'}, stock: [4, 3], lv: 3, bg: 'ch05',
       shortTitle: '第5章 竜の巣窟',
       story: '険しい岩山の先に潜む飛竜。弓の特効と連携で射落とせ！',
       desc: '岩山と飛竜ボス。敵: 竜・弓・術・鎧(4)',
@@ -1804,7 +1805,7 @@
     },
     {
       title: '第6章「先遣軍との決戦」',
-      goal: {type:'boss',text:'大将撃破',cls:'demon'}, stock: [4, 4], bg: 'ch06',
+      goal: {type:'boss',text:'大将撃破',cls:'demon'}, stock: [4, 4], lv: 3, bg: 'ch06',
       shortTitle: '第6章 先遣軍との決戦',
       story: '砦の大将と竜の双ボス。術・弓の特効と連携を駆使せよ！',
       desc: '先遣軍将軍との決戦。敵: 竜・大将・術・騎(4)',
@@ -1872,9 +1873,10 @@
         var up = (d.lv || 1) - 1;
         return makePlayerSquad().concat(d.foes.map(function (f, i) {
           var u = makeUnit('e' + (i + 1), 'enemy', f[0], f[1], f[2]);
-          u.lv = up + 1;
-          u.maxHp += up * 2; u.hp = u.maxHp;
-          u.atk += up; u.def += Math.floor(up / 2);
+          var fu = up + (f[3] || 0); // optional per-foe level offset (bosses)
+          u.lv = fu + 1;
+          u.maxHp += fu * 2; u.hp = u.maxHp;
+          u.atk += fu; u.def += Math.floor(fu / 2);
           return u;
         }));
       }
@@ -1882,43 +1884,43 @@
   }
 
   // ---- Pack 2: chapters 7-12 ----
-  defineChapter({ name: '荒野の追撃', goal: 'all', stock: [3, 3], lv: 2, bg: 'ch07', story: '退却する帝国残党を荒野で追う。',
+  defineChapter({ name: '荒野の追撃', goal: 'all', stock: [3, 3], lv: 4, bg: 'ch07', story: '退却する帝国残党を荒野で追う。',
     synopsis: '王国は反攻を決めた。退却する帝国残党を荒野で追う。物資は少ない。',
     talkBefore: [['バルド', '追撃だ。短期決戦で行く'], ['リーナ', '敵ナイトの機動に注意']],
     talkAfter: [['アレン', '帝国領に入る。ここからは攻める側だ']],
     land: [['rock',100,330,30],['rock',290,330,30],['bush',195,400,40]],
     foes: [['knight',90,180],['knight',300,180],['soldier',150,220],['soldier',240,220],['mage',195,130]] });
-  defineChapter({ name: '密林の進軍', goal: 'break', stock: [3, 2], lv: 2, bg: 'ch08', story: '密林を抜けて敵陣の奥へ。',
+  defineChapter({ name: '密林の進軍', goal: 'break', stock: [3, 3], lv: 4, bg: 'ch08', story: '密林を抜けて敵陣の奥へ。',
     synopsis: '帝国領の密林。移動が歪み、隊列が乱れる。',
     talkBefore: [['ルグナー', '俺は遅い。置いていくか？'], ['アレン', '置いていかない。固まって進む']],
     talkAfter: [['セオ', '密林を抜けた。湖が見える']],
     land: [['forest',80,260,70],['forest',310,380,70],['bush',195,320,34]],
-    foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260]] });
-  defineChapter({ name: '湖畔の籠城', goal: ['defend', 6], stock: [4, 2], lv: 3, bg: 'ch09', story: '援軍が来るまで持ちこたえろ。',
+    foes: [['armor',195,190],['archer',90,130],['archer',300,130],['soldier',280,260],['knight',110,300],['soldier',195,110]] });
+  defineChapter({ name: '湖畔の籠城', goal: ['defend', 8], stock: [4, 0], lv: 6, bg: 'ch09', story: '援軍が来るまで持ちこたえろ。',
     synopsis: 'ミレ湖畔の砦を奪ったアレン隊。帝国の反撃を籠城で受ける。',
     talkBefore: [['ドルガン', '砦は任せろ'], ['セオ', '物資は4。敵の物資が尽きれば撤退も止まる']],
     talkAfter: [['バルド', '砦は守り切った。関所が見えてきた']],
     land: [['water',70,350,70,45],['water',320,350,70,45],['fort',195,470,44]],
-    foes: [['knight',120,180],['knight',270,180],['soldier',195,230],['armor',195,150],['archer',300,110]] });
-  defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 3, bg: 'ch10', story: '重装兵が守る狭い関所。',
+    foes: [['knight',120,230],['knight',270,230],['soldier',195,275],['armor',195,195],['archer',300,150],['knight',55,285],['knight',335,285]] });
+  defineChapter({ name: '黒鉄の関所', goal: 'all', stock: [3, 4], lv: 5, bg: 'ch10', story: '重装兵が守る狭い関所。',
     synopsis: '帝都への道を塞ぐ黒鉄関。隘路の砦に重装兵が陣取る。',
     talkBefore: [['セオ', '重装兵には私の魔法が効く'], ['アレン', '集中攻撃で関を破る']],
     talkAfter: [['リーナ', '関所突破。あとは竜騎兵だけ']],
     land: [['rock',60,300,55],['rock',330,300,55],['fort',195,260,40]],
-    foes: [['armor',150,250],['armor',240,250],['mage',110,150],['mage',280,150],['archer',195,110]] });
-  defineChapter({ name: '蒼竜の再来', goal: ['boss', 'dragon'], stock: [4, 3], lv: 4, bg: 'ch11', story: '新たな飛竜が空を覆う。',
+    foes: [['armor',150,250],['armor',240,250],['mage',110,150],['mage',280,150],['archer',195,110],['knight',195,330]] });
+  defineChapter({ name: '蒼竜の再来', goal: ['boss', 'dragon'], stock: [4, 3], lv: 6, bg: 'ch11', story: '新たな飛竜が空を覆う。',
     synopsis: '川の向こうに帝国竜騎兵の本隊。渡河中に狙われる。',
     talkBefore: [['リーナ', '危険範囲を見て。竜の届く場所に立つな'], ['アレン', '渡り切って、竜を落とす']],
     talkAfter: [['バルド', '竜騎兵は退いた。帝都は近い']],
     land: [['water',195,360,80,35],['forest',70,440,45],['fort',195,180,40]],
-    foes: [['dragon',195,178],['knight',90,230],['knight',300,230],['mage',195,100]] });
-  defineChapter({ name: '帝都への道', goal: ['boss', 'demon'], stock: [5, 4], lv: 4, bg: 'ch12', story: '帝国本軍の大将ジャルクとの決戦。',
+    foes: [['dragon',195,178,3],['knight',90,230],['knight',300,230],['mage',195,100],['archer',110,140],['armor',195,270]] });
+  defineChapter({ name: '帝都への道', goal: ['boss', 'demon'], stock: [4, 4], lv: 7, bg: 'ch12', story: '帝国本軍の大将ジャルクとの決戦。',
     synopsis: '帝国本軍の大将ジャルクが帝都前で待ち受ける。連携と物資のすべてを賭けた決戦。',
     talkBefore: [['ジャルク', 'セルリアの小隊か。よくぞここまで'], ['アレン', '戦争を終わらせに来た']],
     talkAfter: [['ジャルク', '……見事だ。講和を申し入れる'], ['アレン', '帰ろう。みんなで']],
     bossName: 'ジャルク',
     land: [['fort',195,150,46],['fort',195,480,36],['rock',90,300,30],['rock',300,300,30]],
-    foes: [['demon',195,148],['dragon',95,200],['armor',195,260],['mage',300,190],['archer',320,110]] });
+    foes: [['demon',195,148,2],['dragon',95,200,1],['armor',195,260],['mage',300,190],['archer',320,110],['knight',80,300],['soldier',310,300]] });
 
   // ==================== State ====================
   var canvas = null;
@@ -4911,7 +4913,10 @@
 
   // ==================== Chapter Loading & Modal ====================
   // ==================== Sortie selection / injuries / stars ====================
-  var SORTIE_CAP = 5, TURN_GOAL = 8, STAR_KEY = 'senjyutsu-srpg-stars';
+  var SORTIE_CAP = 5, STAR_KEY = 'senjyutsu-srpg-stars';
+  // Star bonus goals per chapter (stage-1 balance; defend chapters use kills).
+  var TURN_GOALS = [5, 5, 0, 4, 4, 5, 5, 5, 0, 5, 4, 4];
+  var DEFEND_KILL_GOALS = { 2: 2, 8: 4 }; // chapter index -> foes to defeat
   var sortie = [];   // ids chosen for this battle
   var slots = [[140,560],[62,592],[246,590],[326,596],[195,622],[70,525]];
 
@@ -4988,13 +4993,17 @@
 
   // ==================== Stars ====================
   function isDefendChapter() { return CHAPTERS[currentChapterIdx].goal.type === 'defend'; }
-  function starGoalText() { return isDefendChapter() ? '敵を2体撃破' : TURN_GOAL + 'ターン以内'; }
+  function starGoalText() {
+    return isDefendChapter()
+      ? '敵を' + (DEFEND_KILL_GOALS[currentChapterIdx] || 2) + '体撃破'
+      : (TURN_GOALS[currentChapterIdx] || 8) + 'ターン以内';
+  }
   function readStars() { try { return JSON.parse(localStorage.getItem(STAR_KEY)) || {}; } catch (e) { return {}; } }
   function settleBattle() {
     var alive = units.filter(function (u) { return u.team === 'player' && u.hp > 0; }).map(function (u) { return u.cls; });
     var foesStart = CHAPTERS[currentChapterIdx].createUnits().filter(function (u) { return u.team === 'enemy'; }).length;
     var foesLeft = units.filter(function (u) { return u.team === 'enemy' && u.hp > 0; }).length;
-    var bonus = isDefendChapter() ? foesStart - foesLeft >= 2 : turn <= TURN_GOAL;
+    var bonus = isDefendChapter() ? foesStart - foesLeft >= (DEFEND_KILL_GOALS[currentChapterIdx] || 2) : turn <= (TURN_GOALS[currentChapterIdx] || 8);
     var n = 1 + (bonus ? 1 : 0) + (alive.length === sortie.length ? 1 : 0);
     // fallen members sit out the next chapter
     Object.keys(playerProgress).forEach(function (cls) {
@@ -5027,6 +5036,14 @@
     terrains = ch.terrains;
     bases = ch.bases;
     units = ch.createUnits();
+    if (ch.lv && ch.lv > 1) { // pack-1 chapters: same enemy scaling as defineChapter
+      var upLv = ch.lv - 1;
+      units.forEach(function (u) {
+        if (u.team !== 'enemy') return;
+        u.lv = ch.lv; u.maxHp += upLv * 2; u.hp = u.maxHp;
+        u.atk += upLv; u.def += Math.floor(upLv / 2);
+      });
+    }
     fillRoster();
     sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
     document.getElementById('sortie-overlay').classList.remove('show');
