@@ -580,6 +580,55 @@
     padding: 2px 5px;
   }
 
+  /* First-time tutorial tip (chapters 1-3): a small card over the field,
+     shown once per chapter after sortie; tap anywhere on it to close. */
+  #tutorial-tip {
+    display: none;
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(364px, calc(100% - 16px));
+    z-index: 15;
+    background: rgba(17, 26, 46, 0.94);
+    border: 1.5px solid var(--gold);
+    border-radius: 10px;
+    padding: 9px 34px 9px 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.62);
+    cursor: pointer;
+  }
+
+  #tutorial-tip.show { display: block; }
+
+  .tutorial-title {
+    margin: 0 0 3px;
+    font-size: 11px;
+    font-weight: 900;
+    letter-spacing: 0.06em;
+    color: var(--gold-light);
+  }
+
+  .tutorial-body {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.55;
+    color: var(--text-main);
+    white-space: pre-line;
+  }
+
+  #btn-tutorial-close {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: 50%;
+    font-size: 13px;
+    line-height: 1;
+  }
+
   /* Chapter Select & Result Overlays */
   .overlay {
     display: none;
@@ -914,6 +963,11 @@
   <main>
     <div id="canvas-wrap">
       <canvas id="game-canvas"></canvas>
+    </div>
+    <div id="tutorial-tip" role="status">
+      <p id="tutorial-title" class="tutorial-title"></p>
+      <p id="tutorial-body" class="tutorial-body"></p>
+      <button id="btn-tutorial-close" aria-label="チュートリアルを閉じる">×</button>
     </div>
   </main>
 
@@ -3237,6 +3291,94 @@
     ctx.restore();
   }
 
+  // Range guides added for clarity (stage 2). Colours deliberately avoid
+  // the existing move (sky blue) / attack & threat (red) / focus (yellow):
+  //   ZOC stop range = violet dashed circle around each enemy
+  //   guard (かばう) range = emerald circle around ルグナー
+  // A dark halo under each ring keeps it readable over the field art and
+  // over the translucent move/attack/threat fills.
+  function drawRangeLabel(x, y, text, color) {
+    ctx.save();
+    ctx.font = 'bold 10px sans-serif';
+    var w = ctx.measureText(text).width + 12;
+    var lx = Math.max(w / 2 + 2, Math.min(FW - w / 2 - 2, x));
+    var ly = Math.max(10, Math.min(FH - 10, y));
+    ctx.fillStyle = 'rgba(9, 15, 28, 0.84)';
+    ctx.fillRect(lx - w / 2, ly - 8, w, 16);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - w / 2, ly - 8, w, 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, lx, ly + 0.5);
+    ctx.restore();
+  }
+
+  // ZOC: shown only while a player unit that can still move is selected or
+  // being dragged, so it never clutters the field at other times. The
+  // circle radius is the exact centre-distance threshold entersZoc uses
+  // for this unit (unit.radius + enemy.radius + ZOC_MARGIN), so it grows
+  // for large units. A dragon exerts ZOC like any enemy (player units
+  // stop at its circle); only a moving dragon ignores ZOC, and no player
+  // unit is a dragon, so the guide is simply skipped for one.
+  function drawZocRanges() {
+    if (phase !== 'player' || !selected || selected.team !== 'player' ||
+        selected.hp <= 0 || selected.acted || selected.moved ||
+        selected.cls === 'dragon') return;
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var e = units[i];
+      if (e.team !== 'enemy' || e.hp <= 0) continue;
+      var r = selected.radius + e.radius + ZOC_MARGIN;
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(167, 139, 250, 0.08)';
+      ctx.fill();
+      ctx.setLineDash([7, 5]);
+      ctx.lineWidth = 4.2;
+      ctx.strokeStyle = 'rgba(24, 12, 48, 0.55)';
+      ctx.stroke();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = 'rgba(196, 181, 253, 0.95)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+    // One legend instead of a label per enemy (those would cover name plates).
+    drawRangeLabel(56, 14, '紫＝移動停止範囲', '#c4b5fd');
+  }
+
+  // Guard range (radius GUARD_RADIUS): faint while かばう is active, clear
+  // while ルグナー is selected before using it (so positioning can be
+  // judged while dragging), strongest when both. No preview once the
+  // skill is spent or the unit has acted.
+  function drawGuardRanges() {
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.hp <= 0 || u.cls !== 'armor' || u.team !== 'player') continue;
+      var isSel = !!(selected && selected.id === u.id);
+      var preview = isSel && !u.acted && !u.skillUsed;
+      if (!u.guarding && !preview) continue;
+      var strong = preview || (isSel && u.guarding);
+      ctx.beginPath();
+      ctx.arc(u.x, u.y, GUARD_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = strong ? 'rgba(52, 211, 153, 0.12)' : 'rgba(52, 211, 153, 0.06)';
+      ctx.fill();
+      ctx.setLineDash([10, 6]);
+      ctx.lineWidth = strong ? 5 : 4;
+      ctx.strokeStyle = 'rgba(4, 32, 22, 0.55)';
+      ctx.stroke();
+      ctx.lineWidth = strong ? 2.8 : 1.8;
+      ctx.strokeStyle = strong ? 'rgba(110, 231, 183, 0.98)' : 'rgba(110, 231, 183, 0.5)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawRangeLabel(u.x, u.y - GUARD_RADIUS, 'かばう範囲', '#6ee7b7');
+    }
+    ctx.restore();
+  }
+
   // Threat area: everywhere a tapped enemy can reach and attack next turn
   var threatIds = {};
   var threatLayer = null;
@@ -3310,6 +3452,10 @@
       ctx.stroke();
       ctx.restore();
     }
+
+    // Clarity guides over the range fills, under the units themselves.
+    drawZocRanges();
+    drawGuardRanges();
 
     // Painter's order: lower units in front so overlapping sprites stay
     // readable; the selected (dragged) unit is always on top.
@@ -4896,6 +5042,7 @@
     var cb = storyState.onDone;
     storyState = null;
     document.getElementById('story-overlay').classList.remove('show');
+    hideTutorial();
     if (cb) cb();
   }
 
@@ -4909,6 +5056,53 @@
   function showChapterIntro() {
     var ch = CHAPTERS[currentChapterIdx];
     showStory(ch.title, ch.synopsis, ch.talkBefore, null);
+  }
+
+  // ==================== First-time tutorials (chapters 1-3) ====================
+  // One short tip per chapter, shown once when the battle actually starts
+  // (sortie confirmed), after the synopsis/dialogue flow. Seen chapters are
+  // remembered in localStorage so replays and chapter-select revisits stay
+  // quiet; a full reset clears the record along with the save.
+  var TUTORIAL_KEY = 'senjyutsu-srpg-tutorial-v1';
+  var TUTORIALS = [
+    {
+      title: '移動と反撃',
+      body: '味方をドラッグし、指を離すと移動確定。そのターンは再移動できません（キャンセル可）。\n' +
+            '敵周りの紫の円に入ると、その場で移動が止まります。\n' +
+            '攻撃した敵が生き残り、こちらが敵の射程内なら反撃を受けます。'
+    },
+    {
+      title: 'スキル',
+      body: 'アレン・ルグナー・リーナは、各章1回だけスキルを使えます。\n' +
+            'ルグナー／リーナは移動後に下のボタン、アレンは敵を倒すと自動で再行動します。'
+    },
+    {
+      title: '反撃の見方',
+      body: '攻撃ボタンの「与◯／受◯」で、反撃で受けるダメージを確認できます。\n' +
+            'リーナの狙撃は反撃なし。ルグナーの「かばう」は緑の円内の味方への攻撃を肩代わりします。'
+    }
+  ];
+
+  function readTutorialSeen() {
+    try { return JSON.parse(localStorage.getItem(TUTORIAL_KEY)) || {}; } catch (e) { return {}; }
+  }
+
+  function hideTutorial() {
+    var tip = document.getElementById('tutorial-tip');
+    if (tip) tip.classList.remove('show');
+  }
+
+  function maybeShowTutorial() {
+    var tip = TUTORIALS[currentChapterIdx];
+    if (!tip) { hideTutorial(); return; }
+    var seen = readTutorialSeen();
+    if (seen[currentChapterIdx]) { hideTutorial(); return; }
+    seen[currentChapterIdx] = true;
+    try { localStorage.setItem(TUTORIAL_KEY, JSON.stringify(seen)); } catch (e) {}
+    document.getElementById('tutorial-title').textContent =
+      'チュートリアル｜第' + (currentChapterIdx + 1) + '章 ' + tip.title;
+    document.getElementById('tutorial-body').textContent = tip.body;
+    document.getElementById('tutorial-tip').classList.add('show');
   }
 
   // ==================== Chapter Loading & Modal ====================
@@ -4975,6 +5169,7 @@
       sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
       document.getElementById('sortie-overlay').classList.remove('show');
       updateAllMaps(); updateHeader(); updateInfoBar(); render();
+      maybeShowTutorial();
     };
     draw();
     document.getElementById('sortie-overlay').classList.add('show');
@@ -5078,6 +5273,7 @@
     document.getElementById('chapter-overlay').classList.remove('show');
     storyState = null;
     document.getElementById('story-overlay').classList.remove('show');
+    hideTutorial();
 
     updateAllMaps();
     updateHeader();
@@ -5165,8 +5361,10 @@
       document.getElementById('confirm-overlay').classList.remove('show');
     });
     document.getElementById('btn-sortie-back').addEventListener('click', openChapterSelect);
+    document.getElementById('tutorial-tip').addEventListener('click', hideTutorial);
     document.getElementById('btn-confirm-reset').addEventListener('click', function () {
       document.getElementById('confirm-overlay').classList.remove('show');
+      try { localStorage.removeItem(TUTORIAL_KEY); } catch (e) {}
       startGame();
       loadChapter(0, false, true);
     });
