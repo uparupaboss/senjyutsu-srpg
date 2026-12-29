@@ -580,6 +580,35 @@
     padding: 2px 5px;
   }
 
+  /* Placement phase (stage 3): swap starting slots before the battle */
+  .place-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .place-hint {
+    flex: 1 1 170px;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: var(--gold-light);
+  }
+
+  .place-bar button {
+    padding: 7px 12px;
+    font-size: 11.5px;
+  }
+
+  /* Enemy general's unique skill, shown while the boss is selected */
+  .boss-skill-row {
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    color: #fbcfe8;
+  }
+
   /* First-time tutorial tip (chapters 1-3): a small card over the field,
      shown once per chapter after sortie; tap anywhere on it to close. */
   #tutorial-tip {
@@ -1004,7 +1033,7 @@
       <h2 class="modal-title">出撃メンバー選択</h2>
       <p id="sortie-info" class="modal-desc"></p>
       <div id="sortie-list" class="chapter-list"></div>
-      <div class="modal-btns"><button id="btn-sortie-back">章選択</button><button id="btn-sortie-go" class="primary">出撃</button></div>
+      <div class="modal-btns"><button id="btn-sortie-back">章選択</button><button id="btn-sortie-place" title="初期配置を入れ替えてから出撃">配置</button><button id="btn-sortie-go" class="primary">出撃</button></div>
     </div>
   </div>
 
@@ -1693,6 +1722,11 @@
       moved: false,        // True once a drag-move is released; cannot move again this turn
       moveOrigin: null,    // {x, y} position before the locked move
       retreating: false,
+      skillUsed: false,     // character skill: once per chapter
+      guarding: false,      // ルグナー「かばう」active until the next player turn
+      buffAtk: 0,           // バルド「号令」ATK bonus until the next player turn
+      buffDef: 0,           // バルド「号令」DEF bonus until the next player turn
+      bossSkillUsed: false, // enemy general's unique skill: once per chapter
       baseHealLeft: BASE_HEAL_MAX_USES // Reset to 1 per chapter
     };
 
@@ -2012,6 +2046,9 @@
   var lastLvMsg = null;
   var aiTimers = [];
   var undoStack = [];            // Snapshots taken before each player action this phase (for キャンセル)
+  var placing = false;           // Pre-battle placement phase: tap two allies to swap starting slots
+  var placeSel = null;           // Ally picked first during placement
+  var placeStart = {};           // id -> {x, y} slots when placement began (for 配置を戻す)
   var pendingMoveSnapshot = null; // Snapshot captured at drag start, pushed only if the move locks
 
   function clearAiTimers() {
@@ -2403,9 +2440,9 @@
     var atkSup = getSupportInfo(atk);
     var defSup = getSupportInfo(def);
 
-    var buffedAtk = Math.round(atk.atk * atkSup.atkMult);
+    var buffedAtk = Math.round((atk.atk + (atk.buffAtk || 0)) * atkSup.atkMult);
     var terrainDef = getTerrainDef(def.x, def.y);
-    var effectiveDef = (atk.cls === 'mage') ? 0 : (def.def + terrainDef + defSup.defBonus);
+    var effectiveDef = (atk.cls === 'mage') ? 0 : (def.def + (def.buffDef || 0) + terrainDef + defSup.defBonus);
     var base = Math.max(1, buffedAtk - effectiveDef);
     var mult = (atk.cls === 'archer' && atk.promoted) ? 1.8 : 1.5;
     var total = eff ? Math.round(base * mult) : base;
@@ -3379,6 +3416,26 @@
     ctx.restore();
   }
 
+  // Placement phase: dashed ring on every ally slot, solid gold on the
+  // ally picked first, so the swap target is obvious on a phone.
+  function drawPlacementGuides() {
+    ctx.save();
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (u.team !== 'player' || u.hp <= 0) continue;
+      var sel = !!(placeSel && placeSel.id === u.id);
+      ctx.beginPath();
+      ctx.arc(u.x, u.y, u.radius + 9, 0, Math.PI * 2);
+      ctx.setLineDash(sel ? [] : [6, 5]);
+      ctx.lineWidth = sel ? 3.4 : 2;
+      ctx.strokeStyle = sel ? '#ffe033' : 'rgba(255, 232, 163, 0.75)';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (sel) drawRangeLabel(u.x, u.y - u.radius - 24, '入れ替え先をタップ', '#ffe033');
+    }
+    ctx.restore();
+  }
+
   // Threat area: everywhere a tapped enemy can reach and attack next turn
   var threatIds = {};
   var threatLayer = null;
@@ -3456,6 +3513,7 @@
     // Clarity guides over the range fills, under the units themselves.
     drawZocRanges();
     drawGuardRanges();
+    if (placing) drawPlacementGuides();
 
     // Painter's order: lower units in front so overlapping sprites stay
     // readable; the selected (dragged) unit is always on top.
@@ -3876,6 +3934,7 @@
 
   function updateInfoBar(customHtml) {
     var bar = document.getElementById('info-bar');
+    if (placing) { updatePlacementBar(bar); return; }
     if (customHtml) {
       bar.innerHTML = customHtml;
       return;
@@ -3947,13 +4006,21 @@
     var skill = '';
     if (rightHtml && selected.team === 'player' && !selected.acted && dropState === 'dropped' && !selected.skillUsed) {
       if (selected.cls === 'armor') skill = 'かばう';
-      if (selected.cls === 'archer' && lockedTarget) skill = '狙撃';
+      else if (selected.cls === 'archer' && lockedTarget) skill = '狙撃';
+      else if (selected.cls === 'giant' && quakeTargets(selected).length) skill = '大地砕き';
+      else if (selected.cls === 'soldier') skill = '号令';
+      else if (selected.cls === 'mage' && lockedTarget) skill = '爆裂魔法';
     }
     if (skill) rightHtml = rightHtml.replace('<div class="act-btns">', '<div class="act-btns"><button id="btn-skill" class="focus-btn">' + skill + '</button>');
 
     var selSup = getSupportInfo(selected);
-    var dispAtk = Math.round(selected.atk * selSup.atkMult);
-    var dispDef = selected.def + selSup.defBonus;
+    var dispAtk = Math.round((selected.atk + (selected.buffAtk || 0)) * selSup.atkMult);
+    var dispDef = selected.def + (selected.buffDef || 0) + selSup.defBonus;
+    var bossSk = bossSkillOf(selected);
+    var bossRow = bossSk
+      ? '<div class="boss-skill-row">固有スキル「' + bossSk.name + '」：HPが半分以下になると次の敵ターン開始時に発動。' +
+        bossSk.desc + (selected.bossSkillUsed ? '（使用済）' : '（未使用）') + '</div>'
+      : '';
 
     bar.innerHTML =
       '<div class="info-row">' +
@@ -3970,7 +4037,7 @@
       '<div class="info-row">' +
         '<div class="badges-wrap">' + terrainHtml + supHtml + weakHtml + expHtml + '</div>' +
         rightHtml +
-      '</div>';
+      '</div>' + bossRow;
 
     var atkBtn = document.getElementById('btn-attack');
     if (atkBtn) {
@@ -4004,8 +4071,19 @@
           selected.guarding = true; // does not consume the action
           updateInfoBar();
           render();
-        } else {
-          performAttack(selected, lockedTarget, true);
+        } else if (selected.cls === 'soldier') {
+          performRally(selected); // does not consume the action
+          updateAllMaps();
+          updateInfoBar();
+          render();
+        } else if (selected.cls === 'giant') {
+          performQuake(selected); // consumes the action
+          clearSelectionAndCheckTurn();
+        } else if (selected.cls === 'mage' && lockedTarget) {
+          performBlast(selected, lockedTarget); // consumes the action
+          clearSelectionAndCheckTurn();
+        } else if (lockedTarget) {
+          performAttack(selected, lockedTarget, true); // リーナ「狙撃」
           clearSelectionAndCheckTurn();
         }
       });
@@ -4267,6 +4345,32 @@
   function onPointerDown(evt) {
     if (phase !== 'player') return;
     evt.preventDefault();
+    if (placing) {
+      // Tap one ally, then another: their starting slots swap. Tapping
+      // the same ally or empty ground cancels the pick.
+      var ppt = getLogicalPoint(evt);
+      var hit = null;
+      for (var pi = units.length - 1; pi >= 0; pi--) {
+        var pu = units[pi];
+        if (pu.team === 'player' && pu.hp > 0 && dist(ppt.x, ppt.y, pu.x, pu.y) <= pu.radius + 14) { hit = pu; break; }
+      }
+      if (!hit || placeSel === hit) {
+        placeSel = null;
+      } else if (!placeSel) {
+        placeSel = hit;
+      } else {
+        var tx = placeSel.x, ty = placeSel.y;
+        placeSel.x = hit.x; placeSel.y = hit.y;
+        hit.x = tx; hit.y = ty;
+        placeSel = null;
+        placeSound();
+        showPopups([{ x: hit.x, y: hit.y - hit.radius - 18, text: '入れ替え', color: '#ffe8a3', size: 14 }], {}, 800);
+      }
+      updateAllMaps();
+      updateInfoBar();
+      render();
+      return;
+    }
     var pt = getLogicalPoint(evt);
     var hitUnit = findUnitAt(pt.x, pt.y);
     var now = Date.now();
@@ -4774,7 +4878,7 @@
   }
 
   function runEnemyTurn() {
-    if (phase === 'ended') return;
+    if (phase === 'ended' || placing) return;
     clearAiTimers();
 
     phase = 'enemy';
@@ -4845,6 +4949,8 @@
           units[i].moved = false;
           units[i].moveOrigin = null;
           units[i].guarding = false;
+          units[i].buffAtk = 0; // 号令 lasts through the enemy turn only
+          units[i].buffDef = 0;
         }
         applyBaseHealing('player');
         applySagePassiveHeal();
@@ -4991,7 +5097,15 @@
       scheduleAi(processEnemyStep, AI_STEP_MS);
     }
 
-    scheduleAi(processEnemyStep, enemyHealed ? 650 : 300);
+    // Enemy general's unique skill fires at the start of the enemy turn
+    // once their HP is at half or below (once per chapter). Finishing
+    // the boss in the same player turn prevents it entirely.
+    var bossHtml = tryBossSkill();
+    if (bossHtml) {
+      updateInfoBar(bossHtml);
+      render();
+    }
+    scheduleAi(processEnemyStep, bossHtml ? 1500 : (enemyHealed ? 650 : 300));
   }
 
   // ==================== Scenario (synopsis + dialogue) ====================
@@ -5073,8 +5187,8 @@
     },
     {
       title: 'スキル',
-      body: 'アレン・ルグナー・リーナは、各章1回だけスキルを使えます。\n' +
-            'ルグナー／リーナは移動後に下のボタン、アレンは敵を倒すと自動で再行動します。'
+      body: '6人全員が、各章1回だけ固有スキルを使えます。\n' +
+            '移動後に下のボタンで発動します（アレンだけは敵を倒すと自動で再行動）。内容は出撃画面で確認できます。'
     },
     {
       title: '反撃の見方',
@@ -5131,8 +5245,13 @@
     var list = document.getElementById('sortie-list');
     function draw() {
       var cost = roster.reduce(function (n, u) { return n + (picked[u.id] ? u.cost : 0); }, 0);
-      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + '\nDEBUG: Lv-/Lv+でレベル変更';
+      var bossName = CHAPTERS[currentChapterIdx].bossName;
+      var bossWarn = (bossName && BOSS_SKILLS[bossName])
+        ? '\n⚠ ' + bossName + '固有「' + BOSS_SKILLS[bossName].name + '」：HP半分以下で次の敵ターンに発動。' + BOSS_SKILLS[bossName].desc
+        : '';
+      document.getElementById('sortie-info').textContent = 'コスト ' + cost + '/' + SORTIE_CAP + '\n★クリア　★' + starGoalText() + '　★全員生存' + bossWarn + '\nDEBUG: Lv-/Lv+でレベル変更';
       document.getElementById('btn-sortie-go').disabled = !cost || cost > SORTIE_CAP;
+      document.getElementById('btn-sortie-place').disabled = !cost || cost > SORTIE_CAP;
       list.innerHTML = '';
       roster.forEach(function (u) {
         var hurt = isInjured(u.cls);
@@ -5164,20 +5283,285 @@
         list.appendChild(row);
       });
     }
-    document.getElementById('btn-sortie-go').onclick = function () {
+    function confirmSortie(place) {
       units = units.filter(function (u) { return u.team !== 'player' || picked[u.id]; });
       sortie = units.filter(function (u) { return u.team === 'player'; }).map(function (u) { return u.cls; });
       document.getElementById('sortie-overlay').classList.remove('show');
-      updateAllMaps(); updateHeader(); updateInfoBar(); render();
-      maybeShowTutorial();
-    };
+      if (place) {
+        startPlacement(); // swap starting slots, then 戦闘開始
+      } else {
+        updateAllMaps(); updateHeader(); updateInfoBar(); render();
+        maybeShowTutorial();
+      }
+    }
+    document.getElementById('btn-sortie-go').onclick = function () { confirmSortie(false); };
+    document.getElementById('btn-sortie-place').onclick = function () { confirmSortie(true); };
     draw();
     document.getElementById('sortie-overlay').classList.add('show');
   }
 
+  // ==================== Placement phase (swap starting slots) ====================
+  // Optional step between sortie selection and the battle: tap two
+  // allies to swap their initial positions (slots only, no free
+  // placement). 戦闘開始 begins the chapter exactly as 出撃 does.
+  function startPlacement() {
+    placing = true;
+    placeSel = null;
+    placeStart = {};
+    units.forEach(function (u) {
+      if (u.team === 'player') placeStart[u.id] = { x: u.x, y: u.y };
+    });
+    selected = null;
+    rayCache = null;
+    isDragging = false;
+    dropState = 'idle';
+    updateAllMaps(); updateHeader(); updateInfoBar(); render();
+  }
+
+  function finishPlacement() {
+    placing = false;
+    placeSel = null;
+    placeStart = {};
+    updateAllMaps(); updateHeader(); updateInfoBar(); render();
+    maybeShowTutorial();
+  }
+
+  function updatePlacementBar(bar) {
+    var msg = placeSel
+      ? plateName(placeSel) + 'を選択中。入れ替える味方をタップ（同じ味方タップで取消）'
+      : '配置入れ替え：味方を2人タップすると初期位置を入れ替えます';
+    bar.innerHTML =
+      '<div class="place-bar">' +
+        '<span class="place-hint">' + msg + '</span>' +
+        '<button id="btn-place-reset">配置を戻す</button>' +
+        '<button id="btn-place-start" class="primary">戦闘開始</button>' +
+      '</div>';
+    document.getElementById('btn-place-start').addEventListener('click', finishPlacement);
+    document.getElementById('btn-place-reset').addEventListener('click', function () {
+      units.forEach(function (u) {
+        var slot = placeStart[u.id];
+        if (slot) { u.x = slot.x; u.y = slot.y; }
+      });
+      placeSel = null;
+      updateAllMaps(); updateInfoBar(); render();
+    });
+  }
+
   // ==================== Character skills (once per chapter) ====================
-  var SKILL_TEXT = { knight: '撃破後に再行動', armor: 'かばう：味方への攻撃を肩代わり', archer: '狙撃：反撃されない攻撃' };
+  var SKILL_TEXT = {
+    knight: '再行動：撃破後に自動でもう一度行動',
+    armor: 'かばう：半径80の味方への攻撃を肩代わり',
+    archer: '狙撃：反撃されない攻撃',
+    giant: '大地砕き：半径100の敵全員に6ダメージ＋吹き飛ばし',
+    soldier: '号令：半径120の味方に攻+2・守+2（次の味方ターンまで）',
+    mage: '爆裂魔法：対象と半径72の敵に魔法ダメージ'
+  };
   var GUARD_RADIUS = 80;
+  var QUAKE_RADIUS = 100, QUAKE_DMG = 6, QUAKE_PUSH = 48; // ドルガン「大地砕き」
+  var RALLY_RADIUS = 120, RALLY_ATK = 2, RALLY_DEF = 2;   // バルド「号令」
+  var BLAST_RADIUS = 72;                                  // セオ「爆裂魔法」
+
+  function quakeTargets(u) {
+    return units.filter(function (e) {
+      return e.team !== u.team && e.hp > 0 && dist(e.x, e.y, u.x, u.y) <= QUAKE_RADIUS;
+    });
+  }
+
+  // Push an enemy straight away from (fromX, fromY), stopping at the
+  // field edge, rock, or another unit. Large units (竜・大将) move half.
+  function knockback(e, fromX, fromY, amount) {
+    var dx = e.x - fromX, dy = e.y - fromY;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    dx /= d; dy /= d;
+    if (e.radius >= 30) amount = Math.round(amount / 2);
+    var pad = e.radius * 0.78;
+    var moved = 0;
+    while (moved < amount) {
+      var nx = e.x + dx * 4, ny = e.y + dy * 4;
+      if (nx < pad || nx > FW - pad || ny < pad || ny > FH - pad) break;
+      if (e.cls !== 'dragon' && getTerrainAt(nx, ny) === 'rock') break;
+      var blocked = false;
+      for (var i = 0; i < units.length; i++) {
+        var other = units[i];
+        if (other.hp > 0 && other.id !== e.id && dist(nx, ny, other.x, other.y) < minSep(e, other) - 0.5) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+      e.x = nx; e.y = ny;
+      moved += 4;
+    }
+    return moved;
+  }
+
+  // ドルガン「大地砕き」: fixed damage to every enemy within
+  // QUAKE_RADIUS plus knockback. Consumes the action; the button only
+  // appears when at least one enemy is in range.
+  function performQuake(u) {
+    var targets = quakeTargets(u);
+    attackSound('giant');
+    var hitMs = fxHitMs('giant');
+    var pops = [{ x: u.x, y: u.y - u.radius - 32, text: '大地砕き!', color: '#fbbf24', size: 18, delay: hitMs }];
+    var flashes = {};
+    var anyDefeated = false;
+    targets.forEach(function (e) {
+      e.hp = Math.max(0, e.hp - QUAKE_DMG);
+      if (e.hp <= 0) anyDefeated = true;
+      flashes[e.id] = true;
+      addAttackFx(u, e, { defeated: e.hp <= 0 });
+      pops.push({ x: e.x, y: e.y - 14, text: '-' + QUAKE_DMG, color: '#fde68a', size: 20, delay: hitMs });
+      if (e.hp > 0) {
+        knockback(e, u.x, u.y, QUAKE_PUSH);
+        updateEnemyRetreatFlag(e);
+      }
+    });
+    hitSound(anyDefeated ? 'defeat' : 'effective', hitMs / 1000);
+    u.acted = true;
+    if (u.team === 'player' && u.hp > 0 && targets.length) {
+      var popsBefore = pops.length;
+      awardExp(u, anyDefeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var i = popsBefore; i < pops.length; i++) pops[i].delay = hitMs + 160;
+    }
+    units = units.filter(function (x) { return x.hp > 0; });
+    showPopups(pops, flashes, 1500);
+  }
+
+  // バルド「号令」: allies within RALLY_RADIUS (including バルド) gain
+  // ATK/DEF until the next player turn starts, so it covers the rest
+  // of this turn's attacks and the whole enemy turn. No action cost,
+  // like かばう.
+  function performRally(u) {
+    attackSound('soldier');
+    var pops = [{ x: u.x, y: u.y - u.radius - 32, text: '号令! 攻+' + RALLY_ATK + ' 守+' + RALLY_DEF, color: '#7dd3fc', size: 17 }];
+    units.forEach(function (a) {
+      if (a.team === u.team && a.hp > 0 && dist(a.x, a.y, u.x, u.y) <= RALLY_RADIUS) {
+        a.buffAtk = RALLY_ATK;
+        a.buffDef = RALLY_DEF;
+        if (a !== u) pops.push({ x: a.x, y: a.y - a.radius - 16, text: '攻+' + RALLY_ATK + ' 守+' + RALLY_DEF, color: '#7dd3fc', size: 13 });
+      }
+    });
+    showPopups(pops, {}, 1300);
+  }
+
+  function blastTargets(u, target) {
+    return units.filter(function (e) {
+      return e.team !== u.team && e.hp > 0 && dist(e.x, e.y, target.x, target.y) <= BLAST_RADIUS;
+    });
+  }
+
+  // セオ「爆裂魔法」: the target takes a normal magic hit (DEF ignored,
+  // effective vs 鎧・巨・将 as usual) and every other enemy within
+  // BLAST_RADIUS of the target takes half. Unlike 狙撃 the main target
+  // can counter if セオ is inside its reach. Consumes the action.
+  function performBlast(atk, target) {
+    attackSound('mage');
+    var res = calcDamage(atk, target);
+    var splashDmg = Math.max(1, Math.ceil(res.dmg / 2));
+    var hitMs = fxHitMs('mage');
+    var pops = [{ x: atk.x, y: atk.y - atk.radius - 36, text: '爆裂魔法!', color: '#c4b5fd', size: 17, delay: hitMs }];
+    if (res.effective) {
+      pops.push({ x: target.x, y: target.y - target.radius - 22, text: '特効!', color: '#ffe033', size: 17, delay: hitMs });
+    }
+    var flashes = {};
+    var anyDefeated = false;
+    blastTargets(atk, target).forEach(function (e) {
+      var dmg = (e === target) ? res.dmg : splashDmg;
+      e.hp = Math.max(0, e.hp - dmg);
+      if (e.hp <= 0) anyDefeated = true;
+      flashes[e.id] = true;
+      addAttackFx(atk, e, {
+        delay: e === target ? 0 : 90,
+        effective: e === target && res.effective,
+        defeated: e.hp <= 0
+      });
+      pops.push({
+        x: e.x, y: e.y - 14, text: '-' + dmg,
+        color: e === target ? '#ffffff' : '#ddd6fe',
+        size: e === target ? 22 : 18,
+        delay: hitMs + (e === target ? 0 : 90)
+      });
+      updateEnemyRetreatFlag(e);
+    });
+    hitSound(anyDefeated ? 'defeat' : (res.effective ? 'effective' : 'normal'), hitMs / 1000);
+
+    var countered = false;
+    if (target.hp > 0 && isInAttackCircle(target, atk)) {
+      countered = true;
+      var cRes = calcDamage(target, atk);
+      atk.hp = Math.max(0, atk.hp - cRes.dmg);
+      var counterDelay = reduceMotion ? 240 : 520;
+      var cHitMs = counterDelay + fxHitMs(target.cls);
+      addAttackFx(target, atk, { delay: counterDelay, effective: cRes.effective, defeated: atk.hp <= 0 });
+      setTimeout(function () { attackSound(target.cls); }, counterDelay);
+      hitSound(atk.hp <= 0 ? 'defeat' : (cRes.effective ? 'effective' : 'normal'), cHitMs / 1000);
+      pops.push({ x: atk.x, y: atk.y - 18, text: '-' + cRes.dmg, color: '#ff8a8a', size: 19, delay: cHitMs });
+      updateEnemyRetreatFlag(atk);
+    }
+
+    atk.acted = true;
+    if (atk.team === 'player' && atk.hp > 0) {
+      var popsBefore = pops.length;
+      awardExp(atk, anyDefeated ? EXP_DEFEAT : EXP_ATTACK, pops);
+      for (var i = popsBefore; i < pops.length; i++) pops[i].delay = hitMs + 160;
+    }
+    units = units.filter(function (x) { return x.hp > 0; });
+    showPopups(pops, flashes, countered ? 1650 : 1400);
+  }
+
+  // ==================== Enemy general skills (once per chapter) ====================
+  // Each general has a different unique skill. Both trigger the same
+  // readable way: at the start of the enemy turn once their HP is at
+  // half or below, so the player can prevent it by finishing the boss
+  // that turn, and the effect itself has a positional answer.
+  var BOSS_SKILLS = {
+    'ヴォルネイ': { name: '戦吼', desc: '半径140以内の味方全員に4ダメージ', radius: 140, dmg: 4 },
+    'ジャルク': { name: '不屈', desc: '自身のHPを12回復し、守+3（永続）', heal: 12, def: 3 }
+  };
+
+  function bossSkillOf(u) {
+    return (u && u.team === 'enemy' && u.charName && BOSS_SKILLS[u.charName]) ? BOSS_SKILLS[u.charName] : null;
+  }
+
+  // Fires a pending boss skill, if any. Returns info-bar HTML when one
+  // triggered so the enemy turn can pause on the announcement.
+  function tryBossSkill() {
+    for (var i = 0; i < units.length; i++) {
+      var b = units[i];
+      var sk = bossSkillOf(b);
+      if (!sk || b.hp <= 0 || b.bossSkillUsed) continue;
+      if (b.hp > b.maxHp / 2) continue;
+      b.bossSkillUsed = true;
+      attackSound('demon');
+      var pops = [{ x: b.x, y: b.y - b.radius - 36, text: b.charName + '「' + sk.name + '」!', color: '#f472b6', size: 19 }];
+      var flashes = {};
+      if (sk.dmg) {
+        // ヴォルネイ「戦吼」: clustered squads (連携) pay for standing
+        // close; spreading out or staying beyond 140 avoids it.
+        units.forEach(function (p) {
+          if (p.team === 'player' && p.hp > 0 && dist(p.x, p.y, b.x, b.y) <= sk.radius) {
+            p.hp = Math.max(0, p.hp - sk.dmg);
+            flashes[p.id] = true;
+            addAttackFx(b, p, { defeated: p.hp <= 0 });
+            pops.push({ x: p.x, y: p.y - 14, text: '-' + sk.dmg, color: '#f9a8d4', size: 19, delay: fxHitMs('demon') });
+          }
+        });
+        hitSound('effective', fxHitMs('demon') / 1000);
+      }
+      if (sk.heal) {
+        // ジャルク「不屈」: sustain + armor. セオ's magic ignores DEF
+        // and 集中攻撃 out-damages the heal, so burst still answers it.
+        var healed = Math.min(sk.heal, b.maxHp - b.hp);
+        b.hp += healed;
+        b.def += sk.def;
+        pops.push({ x: b.x, y: b.y - 14, text: '+' + healed + ' 回復 守+' + sk.def, color: '#4ade80', size: 17, delay: 200 });
+      }
+      units = units.filter(function (x) { return x.hp > 0; });
+      showPopups(pops, flashes, 1700);
+      return '<div class="hint-enemy">⚠ ' + b.charName + 'の固有スキル「' + sk.name + '」発動！' + sk.desc + '</div>';
+    }
+    return null;
+  }
   function guardFor(target) {
     for (var i = 0; i < units.length; i++) {
       var g = units[i];
@@ -5253,6 +5637,9 @@
     syncBaseStock('enemy');
     turn = 1;
     phase = 'player';
+    placing = false;
+    placeSel = null;
+    placeStart = {};
     selected = null;
     rayCache = null;
     isDragging = false;
@@ -5332,7 +5719,7 @@
     });
     syncDebugLvButtons();
     document.getElementById('btn-end').addEventListener('click', function () {
-      if (phase === 'player') runEnemyTurn();
+      if (phase === 'player' && !placing) runEnemyTurn();
     });
     document.getElementById('btn-reset').addEventListener('click', function () {
       loadChapter(currentChapterIdx, true, true);
