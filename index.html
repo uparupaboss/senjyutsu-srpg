@@ -7158,8 +7158,8 @@
         var list = document.getElementById('sortie-list');
         assertEq(list.children.length, 6, 'sortie rows');
         var debugRows = 0;
-        list.children.forEach(function (row) {
-          row.children.forEach(function (child) {
+        Array.from(list.children).forEach(function (row) {
+          Array.from(row.children).forEach(function (child) {
             if (child.className === 'sortie-debug') debugRows++;
           });
         });
